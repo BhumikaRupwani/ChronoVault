@@ -4,15 +4,17 @@
 
 ChronoVault is an independently implemented blockchain-based digital time capsule portfolio project. It combines an encrypted, account-private text vault with an immutable Solidity registry.
 
-## V0.2 working scope
-- Register, sign in and sign out; privately list, create, verify and open text capsules.
+## V0.3 working scope
+- Register, sign in and sign out; privately list, create, verify and open capsules with encrypted text and attachments.
 - Responsive React TypeScript dashboard with countdowns, filters and authenticated capsule details.
 - FastAPI backend, SQLite for development and PostgreSQL-compatible schema.
-- Fernet authenticated encryption; SHA-256 commitment of the encrypted bytes.
+- Fernet authenticated encryption; SHA-256 commitment of the encrypted bytes. Capsule envelope includes message, attachment bytes/filenames, owner, recipient and unlock timestamp.
+- Optional registered recipient: sender and recipient can independently verify the sealed capsule and open it only after release.
+- Up to three PDF, JPEG, PNG or WEBP attachments (2 MiB per file, 5 MiB combined). Private, authenticated downloads are permitted only after unlock.
 - Solidity registry on a local EVM development chain (chain ID 31337), real seal transactions and immutable release timestamps.
 - The API denies access before the selected time, checks ciphertext integrity and, for anchored capsules, requires a matching chain record and blockchain-time authorization before release.
 
-V0.2 supports verified, user-controlled local wallets as well as the original optional **custodial development signer**. Wallet ownership is checked through a single-use, five-minute EIP-191 signed challenge bound to an authenticated account. Wallet-created capsules require a confirmed transaction from the linked wallet, matching the registry, commitment and release time. The server has the decryption key; neither a blockchain nor a smart contract can keep a public on-chain secret confidential. This is a **trusted-service prototype**, not trustless cryptographic timed release. Do not use it for sensitive or irreplaceable data. Titles and account information are not encrypted at rest. No real cryptocurrency is required or accepted.
+V0.2 supports verified, user-controlled local wallets as well as the original optional **custodial development signer**. Wallet ownership is checked through a single-use, five-minute EIP-191 signed challenge bound to an authenticated account. Wallet-created capsules require a confirmed transaction from the linked wallet, matching the registry, commitment and release time. The server has the decryption key; neither a blockchain nor a smart contract can keep a public on-chain secret confidential. This is a **trusted-service prototype**, not trustless cryptographic timed release. Do not use it for sensitive or irreplaceable data. Titles, release timestamps, recipient IDs, attachment counts and account information are stored as database metadata; the V0.3 sealed envelope also cryptographically binds these capsule fields. Message and attachment bytes/filenames are encrypted. No real cryptocurrency is required or accepted.
 
 ## Quick start
 
@@ -55,13 +57,13 @@ flowchart LR
  C -->|Commitment, unlock timestamp, receipt| API
 ```
 
-1. Client sends the title, private message and future time to the authorized service.
-2. The service encrypts the message, computes its SHA-256 ciphertext commitment and, if configured, sends a real local-chain transaction.
+1. Client sends the title, private message, optional attachments and recipient account email, and future time to the authorized service. Recipient must already be registered and must be different from the sender.
+2. The service encrypts the complete versioned payload (including attachment bytes, filenames and recipient ID), computes its SHA-256 ciphertext commitment and, if configured, sends a real local-chain transaction.
 3. The contract stores only a random identifier, commitment, unlock timestamp and registrar. It rejects duplicate identifiers and past dates.
 4. The owner can verify the ciphertext and its receipt before unlock. Open is authorized only after the service clock and blockchain clock both permit access.
-5. The service decrypts the authenticated ciphertext and returns it only to the authenticated owner. Another account cannot access the capsule.
+5. The service decrypts the authenticated ciphertext only after the release checks, verifies that the encrypted owner/recipient ID, title and timestamp match the database metadata, and returns content only to the sender or the selected recipient. All other accounts are denied; files are returned as authenticated downloads with no-store headers.
 
-The development service holds the encryption key. Service-sealed capsules use its development signer; wallet-sealed capsules use the verified wallet, with the registrar stored per capsule. A malicious administrator with the key can decrypt early, so this does not provide trustless time-lock encryption. Local-chain records are not independent or permanent public blockchain proof, and a local chain reset invalidates its old receipts. A failed database write after a successful chain transaction can leave an orphan on-chain commitment. The prototype stores text only; files and recipient sharing are future work. Wallet signing is supported on the local network only.
+The development service holds the encryption key. Service-sealed capsules use its development signer; wallet-sealed capsules use the verified wallet, with the registrar stored per capsule. A malicious administrator with the key can decrypt early, so this does not provide trustless time-lock encryption. Local-chain records are not independent or permanent public blockchain proof, and a local chain reset invalidates its old receipts. A failed database write after a successful chain transaction can leave an orphan on-chain commitment. Wallet signing is supported on the local network only. The V0.3 encrypted envelope does not change existing V0.1/V0.2 ciphertext or commitments: additive schema migration preserves their original decryption format. Attachments are checked for allowed extensions, file headers and sizes but are not malware-scanned. Recipients can see the capsule title, number of attachments and release date before unlock; not attachment filenames or contents. Sharing is fixed at sealing; recipient account verification/recovery and revocation policies remain future work.
 
 ## Tests
 
@@ -73,13 +75,14 @@ python -m unittest discover -s tests -p test_api.py -q
 ./scripts/integration-test.sh
 ```
 
-The integration test uses a disposable SQLite database, a separate localhost chain and fictional accounts. It tests registration, capsule creation, encrypted storage, cross-account privacy, early denial, chain receipt verification, time release, tamper detection, wallet signature replay/expiry and wrong signer, wrong-chain rejection, pending-draft recovery and mobile rendering. Never use a real account or public blockchain for these tests.
+The integration test uses a disposable SQLite database, a separate localhost chain and fictional accounts. It tests registration, capsule creation, encrypted storage, cross-account privacy, early denial, chain receipt verification, time release, tamper detection, wallet signature replay/expiry and wrong signer, wrong-chain rejection, pending-draft recovery, attachment count/size/type limits, recipient authorization, byte-identical downloads after release, metadata tamper denial, legacy decryption and mobile rendering. Never use a real account or public blockchain for these tests.
 
 ## Roadmap
 
 - V0.2: Local wallet binding, user-signed local-chain transactions, receipt verification, pending-draft recovery and PostgreSQL API CI.
 - Later: public testnet configuration and manual MetaMask extension verification.
-- V0.3: Encrypted file uploads, recipient access policy, recovery and key-management design.
+- V0.3: Encrypted file uploads, registered recipient sharing, authenticated post-unlock download, and legacy format compatibility.
+- Later: recovery and stronger key-management design.
 - V0.4: Notifications, transaction history, abuse prevention, accessibility and deployment hardening.
 - V1.0: Portfolio demo and release verification. Independent security review before handling sensitive data.
 

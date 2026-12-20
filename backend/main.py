@@ -1,4 +1,6 @@
-"""ChronoVault V0.2: trusted off-chain encrypted vault + optional local chain."""
+"""ChronoVault V0.3: trusted off-chain encrypted vault + optional local chain."""
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -11,10 +13,11 @@ import time
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -64,13 +67,63 @@ def init_db():
             query(conn,"ALTER TABLE capsules ADD COLUMN IF NOT EXISTS registrar TEXT")
         elif "registrar" not in {r["name"] for r in query(conn,"PRAGMA table_info(capsules)").fetchall()}:
             query(conn,"ALTER TABLE capsules ADD COLUMN registrar TEXT")
+        # Legacy V0.1/V0.2 rows keep their original plaintext-in-Fernet format.
+        for table in ("capsules","wallet_drafts"):
+            fields=(
+                ("recipient_id","TEXT REFERENCES users(id)"),
+                ("payload_version","INTEGER NOT NULL DEFAULT 1"),
+                ("attachment_count","INTEGER NOT NULL DEFAULT 0"),
+            )
+            if PG:
+                for column,kind in fields:
+                    query(conn,f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {kind}")
+            else:
+                existing={r["name"] for r in query(conn,f"PRAGMA table_info({table})").fetchall()}
+                for column,kind in fields:
+                    if column not in existing: query(conn,f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        query(conn,"CREATE INDEX IF NOT EXISTS idx_capsules_recipient ON capsules(recipient_id)")
+
 
 @asynccontextmanager
 async def lifespan(app):
     init_db()
     yield
 
-app = FastAPI(title="ChronoVault", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="ChronoVault", version="0.3.0", lifespan=lifespan)
+
+# Bound the request before JSON decoding, including chunked requests.
+MAX_BODY = 8 * 1024 * 1024
+MAX_FILE = 2 * 1024 * 1024
+MAX_FILES_TOTAL = 5 * 1024 * 1024
+class CapsuleBodyLimit:
+    def __init__(self, app): self.app=app
+    async def __call__(self, scope, receive, send):
+        if scope["type"]!="http" or scope["method"]!="POST" or scope["path"] not in ("/api/v1/capsules","/api/v1/wallet/drafts"):
+            return await self.app(scope,receive,send)
+        raw_length=dict(scope.get("headers",[])).get(b"content-length",b"0")
+        try: length=int(raw_length)
+        except ValueError: length=MAX_BODY+1
+        async def reject():
+            await JSONResponse(status_code=413,content={"detail":"Capsule request exceeds the 8 MiB limit"},headers={"Cache-Control":"no-store"})(scope,receive,send)
+        if length<0 or length>MAX_BODY: return await reject()
+        chunks=[];size=0
+        while True:
+            message=await receive()
+            if message["type"]=="http.disconnect": return
+            chunk=message.get("body",b"");size+=len(chunk)
+            if size>MAX_BODY: return await reject()
+            chunks.append(chunk)
+            if not message.get("more_body"): break
+        body=b"".join(chunks);sent=False
+        async def replay():
+            nonlocal sent
+            if not sent:
+                sent=True
+                return {"type":"http.request","body":body,"more_body":False}
+            return await receive()
+        return await self.app(scope,replay,send)
+app.add_middleware(CapsuleBodyLimit)
+
 
 @app.middleware("http")
 async def headers(request: Request, call_next):
@@ -114,10 +167,24 @@ class Credentials(BaseModel):
 class Register(Credentials):
     name: str = Field(min_length=2,max_length=80)
 
+class AttachmentInput(BaseModel):
+    name: str = Field(min_length=1,max_length=150)
+    media_type: str = Field(pattern=r"^(application/pdf|image/jpeg|image/png|image/webp)$")
+    data: str = Field(min_length=1,max_length=((MAX_FILE+2)//3)*4)
+
 class CapsuleInput(BaseModel):
     title: str = Field(min_length=1,max_length=120)
     message: str = Field(min_length=1,max_length=10000)
     unlock_at: datetime
+    recipient_email: str | None = Field(default=None,max_length=254)
+    attachments: list[AttachmentInput] = Field(default_factory=list,max_length=3)
+    @field_validator("recipient_email")
+    @classmethod
+    def recipient_email_valid(cls,v):
+        if not v: return None
+        v=v.strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",v): raise ValueError("Enter a valid recipient email")
+        return v
     @field_validator("unlock_at")
     @classmethod
     def validate_date(cls,v):
@@ -127,7 +194,7 @@ class CapsuleInput(BaseModel):
 
 @app.get("/api/v1/health")
 def health():
-    return {"status":"ok","version":"0.2.0","storage":"postgresql" if PG else "sqlite","chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
+    return {"status":"ok","version":"0.3.0","storage":"postgresql" if PG else "sqlite","chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
 
 @app.post("/api/v1/register",status_code=201)
 def register(data:Register):
@@ -162,31 +229,61 @@ def chain_call(command, payload):
     except (OSError,subprocess.SubprocessError,ValueError):
         raise HTTPException(503,"Local blockchain unavailable. No time-lock bypass is allowed.")
 
-def metadata(row):
-    return {k:row[k] for k in ("id","title","commitment","unlock_at","created_at","tx_hash","chain_id","contract","registrar")} | {"status":"ready" if time.time()>=row["unlock_at"] else "locked","anchored":bool(row["tx_hash"])}
+def metadata(row, viewer):
+    return {k:row[k] for k in ("id","title","commitment","unlock_at","created_at","tx_hash","chain_id","contract","registrar","attachment_count")} | {"status":"ready" if time.time()>=row["unlock_at"] else "locked","anchored":bool(row["tx_hash"]),"shared":bool(row["recipient_id"]),"access":"owner" if row["owner_id"]==viewer else "recipient"}
 
 def owned(conn,cid,user):
-    row=query(conn,"SELECT * FROM capsules WHERE id=? AND owner_id=?",(cid,user["id"])).fetchone()
+    row=query(conn,"SELECT * FROM capsules WHERE id=? AND (owner_id=? OR recipient_id=?)",(cid,user["id"],user["id"])).fetchone()
     if not row: raise HTTPException(404,"Capsule not found")
     return row
+
+def media_matches(media,raw):
+    if media=="application/pdf": return raw.startswith(b"%PDF-")
+    if media=="image/jpeg": return raw.startswith(b"\xff\xd8\xff")
+    if media=="image/png": return raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if media=="image/webp": return len(raw)>=12 and raw[:4]==b"RIFF" and raw[8:12]==b"WEBP"
+    return False
+
+def pack_capsule(data,cid,user):
+    title=data.title.strip()
+    if not title or not data.message.strip(): raise HTTPException(422,"Add a title and message")
+    recipient=None
+    if data.recipient_email:
+        with db() as conn:
+            row=query(conn,"SELECT id FROM users WHERE email=?",(data.recipient_email,)).fetchone()
+        if not row or row["id"]==user["id"]: raise HTTPException(422,"Choose a different, registered recipient account")
+        recipient=row["id"]
+    attachments=[];total=0
+    suffixes={"application/pdf":(".pdf",),"image/jpeg":(".jpg",".jpeg"),"image/png":(".png",),"image/webp":(".webp",)}
+    for file in data.attachments:
+        name=file.name.strip()
+        if not name or any(ord(c)<32 or ord(c)==127 or c in "/\\" for c in name) or not name.lower().endswith(suffixes[file.media_type]):
+            raise HTTPException(422,"Choose a PDF, JPEG, PNG or WEBP file with a valid file name")
+        try: raw=base64.b64decode(file.data,validate=True)
+        except (ValueError,binascii.Error): raise HTTPException(422,"Invalid attachment encoding")
+        if not raw or len(raw)>MAX_FILE: raise HTTPException(413,"Each attachment must be no larger than 2 MiB")
+        if not media_matches(file.media_type,raw): raise HTTPException(422,"Attachment does not match its declared file type")
+        total+=len(raw)
+        if total>MAX_FILES_TOTAL: raise HTTPException(413,"Total attachment size must be no larger than 5 MiB")
+        attachments.append({"name":name,"media_type":file.media_type,"size":len(raw),"data":base64.b64encode(raw).decode("ascii")})
+    unlock=int(data.unlock_at.timestamp())
+    envelope={"version":2,"id":cid,"owner_id":user["id"],"recipient_id":recipient,"title":title,"unlock_at":unlock,"message":data.message,"attachments":attachments}
+    cipher=FERNET.encrypt(json.dumps(envelope,ensure_ascii=False,separators=(",",":")).encode()).decode()
+    return {"title":title,"recipient_id":recipient,"attachment_count":len(attachments),"unlock_at":unlock,"cipher":cipher,"commitment":digest(cipher)}
 
 @app.get("/api/v1/capsules")
 def capsules(user=Depends(current_user)):
     with db() as conn:
-        return [metadata(r) for r in query(conn,"SELECT * FROM capsules WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()]
+        return [metadata(r,user["id"]) for r in query(conn,"SELECT * FROM capsules WHERE owner_id=? OR recipient_id=? ORDER BY created_at DESC",(user["id"],user["id"])).fetchall()]
 
 @app.post("/api/v1/capsules",status_code=201)
 def create(data:CapsuleInput,user=Depends(current_user)):
-    title=data.title.strip()
-    if not title or not data.message.strip(): raise HTTPException(422,"Add a title and message")
-    unlock=int(data.unlock_at.timestamp())
     cid=secrets.token_hex(32)
-    cipher=FERNET.encrypt(data.message.encode()).decode()
-    commitment=digest(cipher)
-    anchor=chain_call("seal",{"id":cid,"commitment":commitment,"unlock_at":unlock}) if CHAIN else {}
+    packed=pack_capsule(data,cid,user)
+    anchor=chain_call("seal",{"id":cid,"commitment":packed["commitment"],"unlock_at":packed["unlock_at"]}) if CHAIN else {}
     with db() as conn:
-        query(conn,"INSERT INTO capsules(id,owner_id,title,cipher,commitment,unlock_at,created_at,tx_hash,chain_id,contract) VALUES(?,?,?,?,?,?,?,?,?,?)",(cid,user["id"],title,cipher,commitment,unlock,int(time.time()),anchor.get("tx_hash"),anchor.get("chain_id"),anchor.get("contract")))
-        return metadata(owned(conn,cid,user))
+        query(conn,"INSERT INTO capsules(id,owner_id,title,cipher,commitment,unlock_at,created_at,tx_hash,chain_id,contract,recipient_id,payload_version,attachment_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",(cid,user["id"],packed["title"],packed["cipher"],packed["commitment"],packed["unlock_at"],int(time.time()),anchor.get("tx_hash"),anchor.get("chain_id"),anchor.get("contract"),packed["recipient_id"],2,packed["attachment_count"]))
+        return metadata(owned(conn,cid,user),user["id"])
 
 @app.get("/api/v1/capsules/{cid}/verify")
 def verify(cid:str,user=Depends(current_user)):
@@ -199,20 +296,41 @@ def verify(cid:str,user=Depends(current_user)):
         valid=rec["commitment"]==r["commitment"] and rec["unlock_at"]==r["unlock_at"] and rec["registrar_matches"]
         return {"valid":valid,"anchored":True,"detail":"On-chain commitment and timestamp match" if valid else "On-chain record mismatch"}
 
+def release_payload(r,user):
+    if time.time()<r["unlock_at"]: raise HTTPException(423,"This capsule is still time-locked")
+    if not hmac.compare_digest(digest(r["cipher"]),r["commitment"]): raise HTTPException(409,"Capsule integrity check failed")
+    if r["tx_hash"]:
+        if not CHAIN or r["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
+        rec=chain_call("verify",{"id":r["id"],"registrar":r["registrar"]})
+        if rec["commitment"]!=r["commitment"] or rec["unlock_at"]!=r["unlock_at"] or not rec["registrar_matches"]: raise HTTPException(409,"On-chain commitment mismatch")
+        if not rec["is_unlocked"]: raise HTTPException(423,"Blockchain clock has not reached the unlock time")
+    try:
+        plain=FERNET.decrypt(r["cipher"].encode()).decode()
+        if r["payload_version"]==1:
+            if r["recipient_id"] or user["id"]!=r["owner_id"]: raise HTTPException(409,"Legacy capsule authorization mismatch")
+            return {"title":r["title"],"message":plain,"attachments":[]}
+        payload=json.loads(plain)
+        expected={"version":2,"id":r["id"],"owner_id":r["owner_id"],"recipient_id":r["recipient_id"],"title":r["title"],"unlock_at":r["unlock_at"]}
+        if any(payload.get(k)!=v for k,v in expected.items()) or user["id"] not in (payload["owner_id"],payload["recipient_id"]) or len(payload["attachments"])!=r["attachment_count"]:
+            raise HTTPException(409,"Capsule metadata integrity check failed")
+        return payload
+    except (InvalidToken,ValueError,KeyError,TypeError):
+        raise HTTPException(409,"Capsule ciphertext cannot be authenticated")
+
 @app.get("/api/v1/capsules/{cid}/open")
 def open_capsule(cid:str,user=Depends(current_user)):
     with db() as conn:
-        r=owned(conn,cid,user)
-        if time.time()<r["unlock_at"]: raise HTTPException(423,"This capsule is still time-locked")
-        if not hmac.compare_digest(digest(r["cipher"]),r["commitment"]): raise HTTPException(409,"Capsule integrity check failed")
-        if r["tx_hash"]:
-            if not CHAIN or r["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
-            rec=chain_call("verify",{"id":cid,"registrar":r["registrar"]})
-            if rec["commitment"]!=r["commitment"] or rec["unlock_at"]!=r["unlock_at"] or not rec["registrar_matches"]: raise HTTPException(409,"On-chain commitment mismatch")
-            if not rec["is_unlocked"]: raise HTTPException(423,"Blockchain clock has not reached the unlock time")
-        try: return {"title":r["title"],"message":FERNET.decrypt(r["cipher"].encode()).decode()}
-        except InvalidToken: raise HTTPException(409,"Capsule ciphertext cannot be authenticated")
+        payload=release_payload(owned(conn,cid,user),user)
+        return {"title":payload["title"],"message":payload["message"],"attachments":[{"index":i,"name":f["name"],"media_type":f["media_type"],"size":f["size"]} for i,f in enumerate(payload["attachments"])]}
 
+@app.get("/api/v1/capsules/{cid}/attachments/{index}")
+def get_attachment(cid:str,index:int,user=Depends(current_user)):
+    with db() as conn:
+        payload=release_payload(owned(conn,cid,user),user)
+        if index<0 or index>=len(payload["attachments"]): raise HTTPException(404,"Attachment not found")
+        f=payload["attachments"][index]
+        content=base64.b64decode(f["data"],validate=True)
+        return Response(content,media_type="application/octet-stream",headers={"Content-Disposition":f"attachment; filename*=UTF-8''{quote(f['name'],safe='')}","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
 
 class WalletChallenge(BaseModel):
     address: str = Field(pattern=r"^0x[0-9a-fA-F]{40}$")
@@ -261,7 +379,7 @@ def wallet_verify(data:WalletProof,user=Depends(current_user)):
         return {"wallet_address":linked["address"]}
 
 def draft_out(row):
-    return {k:row[k] for k in ("id","title","commitment","unlock_at","created_at","registrar","chain_id","contract")}
+    return {k:row[k] for k in ("id","title","commitment","unlock_at","created_at","registrar","chain_id","contract","attachment_count")} | {"shared":bool(row["recipient_id"])}
 
 def draft_owned(conn,cid,user):
     r=query(conn,"SELECT * FROM wallet_drafts WHERE id=? AND owner_id=?",(cid,user["id"])).fetchone()
@@ -281,13 +399,12 @@ def prepare_wallet_capsule(data:CapsuleInput,user=Depends(current_user)):
     if not user["wallet_address"]: raise HTTPException(403,"Link a wallet first")
     if not CHAIN: raise HTTPException(503,"Local blockchain is not configured")
     if data.unlock_at.timestamp()<time.time()+60: raise HTTPException(422,"Choose an unlock time at least one minute ahead")
-    if not data.title.strip() or not data.message.strip(): raise HTTPException(422,"Add a title and message")
     cid=secrets.token_hex(32)
-    cipher=FERNET.encrypt(data.message.encode()).decode()
-    payload={"id":cid,"commitment":digest(cipher),"unlock_at":int(data.unlock_at.timestamp())}
+    packed=pack_capsule(data,cid,user)
+    payload={"id":cid,"commitment":packed["commitment"],"unlock_at":packed["unlock_at"]}
     tx=chain_call("prepare",payload)
     with db() as conn:
-        query(conn,"INSERT INTO wallet_drafts(id,owner_id,title,cipher,commitment,unlock_at,created_at,registrar,chain_id,contract) VALUES(?,?,?,?,?,?,?,?,?,?)",(cid,user["id"],data.title.strip(),cipher,payload["commitment"],payload["unlock_at"],int(time.time()),user["wallet_address"],tx["chain_id"],tx["to"]))
+        query(conn,"INSERT INTO wallet_drafts(id,owner_id,title,cipher,commitment,unlock_at,created_at,registrar,chain_id,contract,recipient_id,payload_version,attachment_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",(cid,user["id"],packed["title"],packed["cipher"],payload["commitment"],payload["unlock_at"],int(time.time()),user["wallet_address"],tx["chain_id"],tx["to"],packed["recipient_id"],2,packed["attachment_count"]))
         return draft_out(draft_owned(conn,cid,user)) | {"transaction":tx}
 
 @app.get("/api/v1/wallet/drafts/{cid}/transaction")
@@ -304,7 +421,7 @@ def confirm_wallet_capsule(cid:str,data:WalletConfirmation,user=Depends(current_
     with db() as conn:
         current=query(conn,"SELECT * FROM capsules WHERE id=? AND owner_id=?",(cid,user["id"])).fetchone()
         if current:
-            if current["tx_hash"]==tx_hash and current["registrar"]: return metadata(current)
+            if current["tx_hash"]==tx_hash and current["registrar"]: return metadata(current,user["id"])
             raise HTTPException(409,"Capsule already sealed")
         r=draft_owned(conn,cid,user)
         active_registry(r)
@@ -312,9 +429,9 @@ def confirm_wallet_capsule(cid:str,data:WalletConfirmation,user=Depends(current_
         payload={k:r[k] for k in ("id","commitment","unlock_at","registrar")} | {"tx_hash":tx_hash}
         result=chain_call("confirm",payload)
         if not result["valid"]: raise HTTPException(409,result["detail"])
-        query(conn,"INSERT INTO capsules(id,owner_id,title,cipher,commitment,unlock_at,created_at,tx_hash,chain_id,contract,registrar) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",(r["id"],r["owner_id"],r["title"],r["cipher"],r["commitment"],r["unlock_at"],r["created_at"],tx_hash,r["chain_id"],r["contract"],r["registrar"]))
+        query(conn,"INSERT INTO capsules(id,owner_id,title,cipher,commitment,unlock_at,created_at,tx_hash,chain_id,contract,registrar,recipient_id,payload_version,attachment_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",(r["id"],r["owner_id"],r["title"],r["cipher"],r["commitment"],r["unlock_at"],r["created_at"],tx_hash,r["chain_id"],r["contract"],r["registrar"],r["recipient_id"],r["payload_version"],r["attachment_count"]))
         query(conn,"DELETE FROM wallet_drafts WHERE id=? AND owner_id=?",(cid,user["id"]))
-        return metadata(owned(conn,cid,user))
+        return metadata(owned(conn,cid,user),user["id"])
 
 # No echoed validation payload (messages/passwords) in errors.
 from fastapi.exceptions import RequestValidationError

@@ -1,5 +1,5 @@
 """Test only a disposable database and localhost chain."""
-import os,tempfile,time,unittest,json,urllib.request,subprocess
+import os,tempfile,time,unittest,json,urllib.request,subprocess,base64
 from datetime import datetime,timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -23,9 +23,11 @@ class VaultTests(unittest.TestCase):
     def setUp(self):
         self.ctx=TestClient(app)
         self.client=self.ctx.__enter__()
+        self.snapshot=rpc("evm_snapshot",[]) if CHAIN else None
         self.user=self.signup("owner")
         self.other=self.signup("other")
     def tearDown(self):
+        if self.snapshot is not None: rpc("evm_revert",[self.snapshot])
         self.ctx.__exit__(None,None,None)
     def signup(self,label):
         r=self.client.post("/api/v1/register",json={"email":f"{label}-{time.time_ns()}@test.invalid","name":"Fictional "+label,"password":"TestOnly123!x"})
@@ -89,7 +91,7 @@ class VaultTests(unittest.TestCase):
     def test_wallet_signed_capsule(self):
         address=rpc("eth_accounts",[])[1].lower()
         self.link(self.user,address,lambda m:rpc("eth_sign",[address,"0x"+m.encode().hex()]))
-        p={"title":"Wallet fixture","message":"Private synthetic wallet content","unlock_at":datetime.fromtimestamp(time.time()+180,timezone.utc).isoformat()}
+        p={"title":"Wallet fixture","message":"Private synthetic wallet content","unlock_at":datetime.fromtimestamp(time.time()+180,timezone.utc).isoformat(),"recipient_email":self.client.get("/api/v1/me",headers=self.other).json()["email"],"attachments":[{"name":"wallet.pdf","media_type":"application/pdf","data":base64.b64encode(b"%PDF-1.4\nwallet fixture").decode()}]}
         r=self.client.post("/api/v1/wallet/drafts",json=p,headers=self.user)
         self.assertEqual(r.status_code,201,r.text);d=r.json();cid=d["id"]
         self.assertNotIn("cipher",d);self.assertNotIn("message",d)
@@ -106,7 +108,7 @@ class VaultTests(unittest.TestCase):
         hash=rpc("eth_sendTransaction",[{"from":address,"to":tx["to"],"data":tx["data"],"value":"0x0","gas":"0x50000"}])
         r=self.client.post(f"/api/v1/wallet/drafts/{cid}/confirm",headers=self.user,json={"tx_hash":hash})
         self.assertEqual(r.status_code,201,r.text);c=r.json()
-        self.assertEqual(c["registrar"],address);self.assertEqual(c["tx_hash"],hash)
+        self.assertEqual(c["registrar"],address);self.assertEqual(c["tx_hash"],hash);self.assertEqual(c["attachment_count"],1);self.assertTrue(c["shared"]);self.assertEqual(self.client.get("/api/v1/capsules",headers=self.other).json()[0]["id"],cid)
         self.assertEqual(self.client.get("/api/v1/wallet/drafts",headers=self.user).json(),[])
         self.assertEqual(self.client.post(f"/api/v1/wallet/drafts/{cid}/confirm",headers=self.user,json={"tx_hash":hash}).status_code,201)
         self.assertTrue(self.client.get(f"/api/v1/capsules/{cid}/verify",headers=self.user).json()["valid"])
@@ -114,6 +116,65 @@ class VaultTests(unittest.TestCase):
         rpc("evm_increaseTime",[200]);rpc("evm_mine",[])
         with patch("backend.main.time.time",return_value=c["unlock_at"]+1):
             self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/open",headers=self.user).json()["message"],p["message"])
+            self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/attachments/0",headers=self.other).content,b"%PDF-1.4\nwallet fixture")
+    def test_recipient_and_encrypted_attachment(self):
+        recipient_email=self.client.get("/api/v1/me",headers=self.other).json()["email"]
+        outsider=self.signup("outsider")
+        raw=b"%PDF-1.4\nfictional attachment bytes\n%%EOF"
+        file={"name":"memory.pdf","media_type":"application/pdf","data":base64.b64encode(raw).decode()}
+        p={"title":"Shared memory","message":"Synthetic secret","unlock_at":datetime.fromtimestamp(time.time()+15,timezone.utc).isoformat(),"recipient_email":recipient_email,"attachments":[file]}
+        r=self.client.post("/api/v1/capsules",headers=self.user,json=p)
+        self.assertEqual(r.status_code,201,r.text);c=r.json();cid=c["id"]
+        self.assertEqual(c["attachment_count"],1);self.assertTrue(c["shared"])
+        self.assertNotIn("memory.pdf",r.text);self.assertNotIn("Synthetic secret",r.text)
+        recipient=self.client.get("/api/v1/capsules",headers=self.other).json()[0]
+        self.assertEqual(recipient["access"],"recipient");self.assertEqual(recipient["id"],cid)
+        self.assertNotIn("recipient_id",recipient)
+        self.assertEqual(self.client.get("/api/v1/capsules",headers=outsider).json(),[])
+        with db() as conn:
+            row=query(conn,"SELECT cipher FROM capsules WHERE id=?",(cid,)).fetchone()
+            for secret in ("memory.pdf","Synthetic secret",file["data"]): self.assertNotIn(secret,row["cipher"])
+        for headers in (self.user,self.other):
+            self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/open",headers=headers).status_code,423)
+            self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/attachments/0",headers=headers).status_code,423)
+        self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/attachments/0",headers=outsider).status_code,404)
+        if CHAIN:
+            rpc("evm_increaseTime",[30]);rpc("evm_mine",[])
+        with patch("backend.main.time.time",return_value=c["unlock_at"]+1):
+            for headers in (self.user,self.other):
+                opened=self.client.get(f"/api/v1/capsules/{cid}/open",headers=headers)
+                self.assertEqual(opened.status_code,200,opened.text)
+                self.assertEqual(opened.json()["attachments"][0]["name"],"memory.pdf")
+                self.assertNotIn("data",opened.json()["attachments"][0])
+                download=self.client.get(f"/api/v1/capsules/{cid}/attachments/0",headers=headers)
+                self.assertEqual(download.content,raw)
+                self.assertEqual(download.headers["cache-control"],"no-store")
+                self.assertTrue(download.headers["content-disposition"].startswith("attachment;"))
+            self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/open",headers=outsider).status_code,404)
+            # A tampered recipient index cannot authorize decryption.
+            outsider_id=self.client.get("/api/v1/me",headers=outsider).json()["id"]
+            with db() as conn: query(conn,"UPDATE capsules SET recipient_id=? WHERE id=?",(outsider_id,cid))
+            self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/open",headers=outsider).status_code,409)
+    def test_attachment_validation(self):
+        p={"title":"Invalid file fixture","message":"fictional","unlock_at":datetime.fromtimestamp(time.time()+180,timezone.utc).isoformat()}
+        file={"name":"bad.pdf","media_type":"application/pdf","data":base64.b64encode(b"not PDF").decode()}
+        for files in ([file],[dict(file,name="../escape.pdf")],[dict(file,data="@@@")],[file]*4):
+            self.assertEqual(self.client.post("/api/v1/capsules",json={**p,"attachments":files},headers=self.user).status_code,422)
+        self.assertEqual(self.client.post("/api/v1/capsules",json={**p,"recipient_email":"unknown@test.invalid"},headers=self.user).status_code,422)
+        # Correctly typed media above the per-file byte limit is rejected.
+        oversized=base64.b64encode(b"%PDF-"+b"x"*(2*1024*1024)).decode()
+        self.assertIn(self.client.post("/api/v1/capsules",json={**p,"attachments":[dict(file,data=oversized)]},headers=self.user).status_code,(413,422))
+        self.assertEqual(self.client.post("/api/v1/capsules",content=b"x"*(8*1024*1024+1),headers={**self.user,"content-type":"application/json"}).status_code,413)
+    def test_legacy_capsule_remains_readable(self):
+        from backend.main import FERNET,digest
+        user_id=self.client.get("/api/v1/me",headers=self.user).json()["id"]
+        cipher=FERNET.encrypt(b"Legacy fictional message").decode()
+        cid=__import__("secrets").token_hex(32)
+        with db() as conn:
+            query(conn,"INSERT INTO capsules(id,owner_id,title,cipher,commitment,unlock_at,created_at) VALUES(?,?,?,?,?,?,?)",(cid,user_id,"Legacy",cipher,digest(cipher),int(time.time())-1,int(time.time())-10))
+        result=self.client.get(f"/api/v1/capsules/{cid}/open",headers=self.user)
+        self.assertEqual(result.status_code,200,result.text);self.assertEqual(result.json()["message"],"Legacy fictional message")
+        self.assertEqual(result.json()["attachments"],[])
     def test_invalid_and_session(self):
         r=self.client.post("/api/v1/capsules",headers=self.user,json={"title":"X","message":"private","unlock_at":"2001-01-01T00:00:00Z"})
         self.assertEqual(r.status_code,422);self.assertNotIn("private",r.text)
