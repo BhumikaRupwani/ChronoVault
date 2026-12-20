@@ -18,3 +18,32 @@ jobs:
       - run: python -m playwright install --with-deps chromium
       - run: python -m unittest discover -s tests -p test_api.py -q
       - run: ./scripts/integration-test.sh
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: chrono
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: chrono
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - run: pip install -r backend/requirements.txt httpx
+      - run: python -m unittest discover -s tests -p test_api.py -q
+        env:
+          TEST_DATABASE_URL: postgresql://chrono:ci-only@localhost:5432/chrono

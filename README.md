@@ -4,7 +4,7 @@
 
 ChronoVault is an independently implemented blockchain-based digital time capsule portfolio project. It combines an encrypted, account-private text vault with an immutable Solidity registry.
 
-## V0.1 working scope
+## V0.2 working scope
 - Register, sign in and sign out; privately list, create, verify and open text capsules.
 - Responsive React TypeScript dashboard with countdowns, filters and authenticated capsule details.
 - FastAPI backend, SQLite for development and PostgreSQL-compatible schema.
@@ -12,7 +12,7 @@ ChronoVault is an independently implemented blockchain-based digital time capsul
 - Solidity registry on a local EVM development chain (chain ID 31337), real seal transactions and immutable release timestamps.
 - The API denies access before the selected time, checks ciphertext integrity and, for anchored capsules, requires a matching chain record and blockchain-time authorization before release.
 
-The local chain uses a **custodial development signer**, not a user-controlled wallet. The server has the decryption key; neither a blockchain nor a smart contract can keep a public on-chain secret confidential. This is a **trusted-service prototype**, not trustless cryptographic timed release. Do not use it for sensitive or irreplaceable data. Titles and account information are not encrypted at rest. No real cryptocurrency is required or accepted.
+V0.2 supports verified, user-controlled local wallets as well as the original optional **custodial development signer**. Wallet ownership is checked through a single-use, five-minute EIP-191 signed challenge bound to an authenticated account. Wallet-created capsules require a confirmed transaction from the linked wallet, matching the registry, commitment and release time. The server has the decryption key; neither a blockchain nor a smart contract can keep a public on-chain secret confidential. This is a **trusted-service prototype**, not trustless cryptographic timed release. Do not use it for sensitive or irreplaceable data. Titles and account information are not encrypted at rest. No real cryptocurrency is required or accepted.
 
 ## Quick start
 
@@ -30,9 +30,19 @@ npm run compile
 
 Open http://127.0.0.1:8200. Create a test account and a test capsule with a future unlock date.
 
-The script creates a persistent **local development** blockchain database and encryption key under .chain (ignored by Git), a persistent SQLite database and stores the contract address. Do not delete those files if you need existing test capsules. Do not use the unlocked node accounts on any public chain. The node and API bind to localhost. For PostgreSQL, set DATABASE_URL to a private PostgreSQL connection string and install psycopg. PostgreSQL compatibility is not yet verified by integration tests.
+The script creates a persistent **local development** blockchain database and encryption key under .chain (ignored by Git), a persistent SQLite database and stores the contract address. Do not delete those files if you need existing test capsules. Do not use the unlocked node accounts on any public chain. The node and API bind to localhost. For PostgreSQL, set DATABASE_URL to a private PostgreSQL connection string and install psycopg. PostgreSQL API coverage is configured as a separate CI job; the local browser and chain integration tests use SQLite.
 
 For an unanchored, local-only vault set CHRONO_ENCRYPTION_KEY and start `python -m uvicorn backend.main:app --host 127.0.0.1 --port 8200`. The UI and API explicitly distinguish unanchored capsules from anchored ones.
+
+### Connect MetaMask (local development only)
+
+1. Start the local development script and open the app at http://127.0.0.1:8200.
+2. In MetaMask or another compatible injected wallet, add a local network with RPC http://127.0.0.1:8545 and chain ID 31337. Use a dedicated **development-only** account with local test funds (never a wallet holding real funds).
+3. After signing into ChronoVault, choose Connect wallet. Read and approve the ownership challenge (a signature, not a transfer). A wallet is linked to a single account; replacement and unlinking are not supported in V0.2.
+4. Create a future capsule with the wallet checkbox selected. The service stores an encrypted draft; review and authorize the zero-value contract transaction in the wallet. A draft is sealed only after receipt and registry verification. If rejected or pending, resume the encrypted draft and confirm its transaction hash when available.
+5. The service's existing login, access controls and encryption remain in place. The server never receives a wallet seed phrase or private key. A local-chain record is not a public testnet receipt.
+
+The integration test simulates the injected EIP-1193 provider against a real disposable local EVM chain; a manual test with the MetaMask extension itself remains outstanding.
 
 ## Architecture
 
@@ -51,7 +61,7 @@ flowchart LR
 4. The owner can verify the ciphertext and its receipt before unlock. Open is authorized only after the service clock and blockchain clock both permit access.
 5. The service decrypts the authenticated ciphertext and returns it only to the authenticated owner. Another account cannot access the capsule.
 
-The development service holds the key and acts as the registry signer. A malicious administrator with the key can decrypt early, so this does not provide trustless time-lock encryption. Local-chain records are not independent or permanent public blockchain proof, and a local chain reset invalidates its old receipts. A failed database write after a successful chain transaction can leave an orphan on-chain commitment. The prototype stores text only; files, recipient sharing and MetaMask are future work.
+The development service holds the encryption key. Service-sealed capsules use its development signer; wallet-sealed capsules use the verified wallet, with the registrar stored per capsule. A malicious administrator with the key can decrypt early, so this does not provide trustless time-lock encryption. Local-chain records are not independent or permanent public blockchain proof, and a local chain reset invalidates its old receipts. A failed database write after a successful chain transaction can leave an orphan on-chain commitment. The prototype stores text only; files and recipient sharing are future work. Wallet signing is supported on the local network only.
 
 ## Tests
 
@@ -63,11 +73,12 @@ python -m unittest discover -s tests -p test_api.py -q
 ./scripts/integration-test.sh
 ```
 
-The integration test uses a disposable SQLite database, a separate localhost chain and fictional accounts. It tests registration, capsule creation, encrypted storage, cross-account privacy, early denial, chain receipt verification, time release, tamper detection and mobile rendering. Never use a real account or public blockchain for these tests.
+The integration test uses a disposable SQLite database, a separate localhost chain and fictional accounts. It tests registration, capsule creation, encrypted storage, cross-account privacy, early denial, chain receipt verification, time release, tamper detection, wallet signature replay/expiry and wrong signer, wrong-chain rejection, pending-draft recovery and mobile rendering. Never use a real account or public blockchain for these tests.
 
 ## Roadmap
 
-- V0.2: User-controlled wallet binding and a testnet-compatible registry integration; PostgreSQL regression tests.
+- V0.2: Local wallet binding, user-signed local-chain transactions, receipt verification, pending-draft recovery and PostgreSQL API CI.
+- Later: public testnet configuration and manual MetaMask extension verification.
 - V0.3: Encrypted file uploads, recipient access policy, recovery and key-management design.
 - V0.4: Notifications, transaction history, abuse prevention, accessibility and deployment hardening.
 - V1.0: Portfolio demo and release verification. Independent security review before handling sensitive data.

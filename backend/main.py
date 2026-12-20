@@ -1,4 +1,4 @@
-"""ChronoVault V0.1: trusted off-chain encrypted vault + optional local chain."""
+"""ChronoVault V0.2: trusted off-chain encrypted vault + optional local chain."""
 import hashlib
 import hmac
 import json
@@ -54,15 +54,23 @@ def init_db():
         for sql in (
             "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password_hash TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), expires BIGINT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS capsules (id TEXT PRIMARY KEY, owner_id TEXT REFERENCES users(id), title TEXT NOT NULL, cipher TEXT NOT NULL, commitment TEXT NOT NULL, unlock_at BIGINT NOT NULL, created_at BIGINT NOT NULL, tx_hash TEXT, chain_id INTEGER, contract TEXT)"
+            "CREATE TABLE IF NOT EXISTS capsules (id TEXT PRIMARY KEY, owner_id TEXT REFERENCES users(id), title TEXT NOT NULL, cipher TEXT NOT NULL, commitment TEXT NOT NULL, unlock_at BIGINT NOT NULL, created_at BIGINT NOT NULL, tx_hash TEXT, chain_id INTEGER, contract TEXT, registrar TEXT)",
+            "CREATE TABLE IF NOT EXISTS wallet_links (user_id TEXT PRIMARY KEY REFERENCES users(id), address TEXT UNIQUE NOT NULL, verified_at BIGINT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS wallet_challenges (user_id TEXT PRIMARY KEY REFERENCES users(id), address TEXT NOT NULL, message TEXT NOT NULL, nonce TEXT NOT NULL, expires BIGINT NOT NULL, used INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS wallet_drafts (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id), title TEXT NOT NULL, cipher TEXT NOT NULL, commitment TEXT NOT NULL, unlock_at BIGINT NOT NULL, created_at BIGINT NOT NULL, registrar TEXT NOT NULL, chain_id INTEGER NOT NULL, contract TEXT NOT NULL)"
         ): query(conn,sql)
+        # Additive migration leaves all V0.1 encrypted records intact.
+        if PG:
+            query(conn,"ALTER TABLE capsules ADD COLUMN IF NOT EXISTS registrar TEXT")
+        elif "registrar" not in {r["name"] for r in query(conn,"PRAGMA table_info(capsules)").fetchall()}:
+            query(conn,"ALTER TABLE capsules ADD COLUMN registrar TEXT")
 
 @asynccontextmanager
 async def lifespan(app):
     init_db()
     yield
 
-app = FastAPI(title="ChronoVault", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="ChronoVault", version="0.2.0", lifespan=lifespan)
 
 @app.middleware("http")
 async def headers(request: Request, call_next):
@@ -82,13 +90,14 @@ def digest(value): return hashlib.sha256(value.encode()).hexdigest()
 def new_session(conn, user):
     token = secrets.token_urlsafe(32)
     query(conn,"INSERT INTO sessions(digest,user_id,expires) VALUES(?,?,?)",(digest(token),user["id"],int(time.time())+86400))
-    return {"token":token,"user":{"id":user["id"],"name":user["name"],"email":user["email"]}}
+    wallet=query(conn,"SELECT address FROM wallet_links WHERE user_id=?",(user["id"],)).fetchone()
+    return {"token":token,"user":{"id":user["id"],"name":user["name"],"email":user["email"],"wallet_address":wallet["address"] if wallet else None}}
 
 def current_user(request: Request):
     raw = request.headers.get("Authorization","")
     if not raw.startswith("Bearer "): raise HTTPException(401,"Sign in to continue")
     with db() as conn:
-        row = query(conn,"SELECT u.id,u.name,u.email FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>?",(digest(raw[7:]),int(time.time()))).fetchone()
+        row = query(conn,"SELECT u.id,u.name,u.email,w.address AS wallet_address FROM users u JOIN sessions s ON s.user_id=u.id LEFT JOIN wallet_links w ON w.user_id=u.id WHERE s.digest=? AND s.expires>?",(digest(raw[7:]),int(time.time()))).fetchone()
         if not row: raise HTTPException(401,"Your session expired. Sign in again.")
         return dict(row)
 
@@ -118,7 +127,7 @@ class CapsuleInput(BaseModel):
 
 @app.get("/api/v1/health")
 def health():
-    return {"status":"ok","version":"0.1.0","storage":"postgresql" if PG else "sqlite","chain_mode":"local-chain" if CHAIN else "unanchored"}
+    return {"status":"ok","version":"0.2.0","storage":"postgresql" if PG else "sqlite","chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
 
 @app.post("/api/v1/register",status_code=201)
 def register(data:Register):
@@ -154,7 +163,7 @@ def chain_call(command, payload):
         raise HTTPException(503,"Local blockchain unavailable. No time-lock bypass is allowed.")
 
 def metadata(row):
-    return {k:row[k] for k in ("id","title","commitment","unlock_at","created_at","tx_hash","chain_id","contract")} | {"status":"ready" if time.time()>=row["unlock_at"] else "locked","anchored":bool(row["tx_hash"])}
+    return {k:row[k] for k in ("id","title","commitment","unlock_at","created_at","tx_hash","chain_id","contract","registrar")} | {"status":"ready" if time.time()>=row["unlock_at"] else "locked","anchored":bool(row["tx_hash"])}
 
 def owned(conn,cid,user):
     row=query(conn,"SELECT * FROM capsules WHERE id=? AND owner_id=?",(cid,user["id"])).fetchone()
@@ -186,7 +195,7 @@ def verify(cid:str,user=Depends(current_user)):
         if not hmac.compare_digest(digest(r["cipher"]),r["commitment"]): return {"valid":False,"anchored":bool(r["tx_hash"]),"detail":"Stored ciphertext does not match its commitment"}
         if not r["tx_hash"]: return {"valid":True,"anchored":False,"detail":"Local ciphertext integrity confirmed; not yet blockchain anchored"}
         if not CHAIN or r["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
-        rec=chain_call("verify",{"id":cid})
+        rec=chain_call("verify",{"id":cid,"registrar":r["registrar"]})
         valid=rec["commitment"]==r["commitment"] and rec["unlock_at"]==r["unlock_at"] and rec["registrar_matches"]
         return {"valid":valid,"anchored":True,"detail":"On-chain commitment and timestamp match" if valid else "On-chain record mismatch"}
 
@@ -198,11 +207,114 @@ def open_capsule(cid:str,user=Depends(current_user)):
         if not hmac.compare_digest(digest(r["cipher"]),r["commitment"]): raise HTTPException(409,"Capsule integrity check failed")
         if r["tx_hash"]:
             if not CHAIN or r["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
-            rec=chain_call("verify",{"id":cid})
+            rec=chain_call("verify",{"id":cid,"registrar":r["registrar"]})
             if rec["commitment"]!=r["commitment"] or rec["unlock_at"]!=r["unlock_at"] or not rec["registrar_matches"]: raise HTTPException(409,"On-chain commitment mismatch")
             if not rec["is_unlocked"]: raise HTTPException(423,"Blockchain clock has not reached the unlock time")
         try: return {"title":r["title"],"message":FERNET.decrypt(r["cipher"].encode()).decode()}
         except InvalidToken: raise HTTPException(409,"Capsule ciphertext cannot be authenticated")
+
+
+class WalletChallenge(BaseModel):
+    address: str = Field(pattern=r"^0x[0-9a-fA-F]{40}$")
+
+class WalletProof(BaseModel):
+    nonce: str = Field(pattern=r"^[0-9a-f]{64}$")
+    signature: str = Field(pattern=r"^0x[0-9a-fA-F]{130}$")
+
+class WalletConfirmation(BaseModel):
+    tx_hash: str = Field(pattern=r"^0x[0-9a-fA-F]{64}$")
+
+def recover_wallet(message,signature):
+    try:
+        result=subprocess.run(["node","scripts/wallet.mjs"],cwd=ROOT,input=json.dumps({"message":message,"signature":signature}),capture_output=True,text=True,timeout=10,check=True)
+        return json.loads(result.stdout).get("address")
+    except (OSError,subprocess.SubprocessError,ValueError):
+        raise HTTPException(503,"Wallet verifier unavailable")
+
+@app.post("/api/v1/wallet/challenge")
+def wallet_challenge(data:WalletChallenge,user=Depends(current_user)):
+    address=data.address.lower()
+    if address=="0x"+"0"*40: raise HTTPException(422,"Invalid wallet address")
+    if user["wallet_address"] and address!=user["wallet_address"]:
+        raise HTTPException(409,"This account is already linked to a different wallet")
+    nonce=secrets.token_hex(32)
+    expiry=int(time.time())+300
+    origin=os.getenv("CHRONO_PUBLIC_ORIGIN","http://127.0.0.1:8200")
+    message=f"ChronoVault wallet ownership verification\nApplication: {origin}\nAccount: {user['id']}\nWallet: {address}\nLocal chain: 31337\nNonce: {nonce}\nExpires (UTC): {datetime.fromtimestamp(expiry,timezone.utc).isoformat()}\nThis signature links your wallet. It does not authorize a transaction or payment."
+    with db() as conn:
+        existing=query(conn,"SELECT user_id FROM wallet_links WHERE address=?",(address,)).fetchone()
+        if existing and existing["user_id"]!=user["id"]: raise HTTPException(409,"Wallet is already linked to an account")
+        query(conn,"INSERT INTO wallet_challenges(user_id,address,message,nonce,expires,used) VALUES(?,?,?,?,?,0) ON CONFLICT(user_id) DO UPDATE SET address=excluded.address,message=excluded.message,nonce=excluded.nonce,expires=excluded.expires,used=0",(user["id"],address,message,nonce,expiry))
+    return {"nonce":nonce,"message":message,"expires_at":expiry}
+
+@app.post("/api/v1/wallet/verify")
+def wallet_verify(data:WalletProof,user=Depends(current_user)):
+    with db() as conn:
+        challenge=query(conn,"SELECT * FROM wallet_challenges WHERE user_id=? AND nonce=? AND used=0 AND expires>?",(user["id"],data.nonce,int(time.time()))).fetchone()
+        if not challenge: raise HTTPException(400,"Challenge expired or already used. Request a new one.")
+        if recover_wallet(challenge["message"],data.signature)!=challenge["address"]: raise HTTPException(400,"Signature does not match the requested wallet")
+        used=query(conn,"UPDATE wallet_challenges SET used=1 WHERE user_id=? AND nonce=? AND used=0 AND expires>?",(user["id"],data.nonce,int(time.time())))
+        if used.rowcount!=1: raise HTTPException(400,"Challenge expired or already used")
+        query(conn,"INSERT INTO wallet_links(user_id,address,verified_at) VALUES(?,?,?) ON CONFLICT DO NOTHING",(user["id"],challenge["address"],int(time.time())))
+        linked=query(conn,"SELECT address FROM wallet_links WHERE user_id=?",(user["id"],)).fetchone()
+        if not linked or linked["address"]!=challenge["address"]: raise HTTPException(409,"Wallet already linked to another account")
+        return {"wallet_address":linked["address"]}
+
+def draft_out(row):
+    return {k:row[k] for k in ("id","title","commitment","unlock_at","created_at","registrar","chain_id","contract")}
+
+def draft_owned(conn,cid,user):
+    r=query(conn,"SELECT * FROM wallet_drafts WHERE id=? AND owner_id=?",(cid,user["id"])).fetchone()
+    if not r: raise HTTPException(404,"Pending capsule not found")
+    return r
+
+def active_registry(row):
+    if not CHAIN or row["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
+
+@app.get("/api/v1/wallet/drafts")
+def drafts(user=Depends(current_user)):
+    with db() as conn:
+        return [draft_out(r) for r in query(conn,"SELECT * FROM wallet_drafts WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()]
+
+@app.post("/api/v1/wallet/drafts",status_code=201)
+def prepare_wallet_capsule(data:CapsuleInput,user=Depends(current_user)):
+    if not user["wallet_address"]: raise HTTPException(403,"Link a wallet first")
+    if not CHAIN: raise HTTPException(503,"Local blockchain is not configured")
+    if data.unlock_at.timestamp()<time.time()+60: raise HTTPException(422,"Choose an unlock time at least one minute ahead")
+    if not data.title.strip() or not data.message.strip(): raise HTTPException(422,"Add a title and message")
+    cid=secrets.token_hex(32)
+    cipher=FERNET.encrypt(data.message.encode()).decode()
+    payload={"id":cid,"commitment":digest(cipher),"unlock_at":int(data.unlock_at.timestamp())}
+    tx=chain_call("prepare",payload)
+    with db() as conn:
+        query(conn,"INSERT INTO wallet_drafts(id,owner_id,title,cipher,commitment,unlock_at,created_at,registrar,chain_id,contract) VALUES(?,?,?,?,?,?,?,?,?,?)",(cid,user["id"],data.title.strip(),cipher,payload["commitment"],payload["unlock_at"],int(time.time()),user["wallet_address"],tx["chain_id"],tx["to"]))
+        return draft_out(draft_owned(conn,cid,user)) | {"transaction":tx}
+
+@app.get("/api/v1/wallet/drafts/{cid}/transaction")
+def draft_transaction(cid:str,user=Depends(current_user)):
+    with db() as conn:
+        r=draft_owned(conn,cid,user)
+        active_registry(r)
+        if time.time()>=r["unlock_at"]: raise HTTPException(409,"Unlock time has passed. Confirm a previously sent transaction instead.")
+        return chain_call("prepare",{k:r[k] for k in ("id","commitment","unlock_at")})
+
+@app.post("/api/v1/wallet/drafts/{cid}/confirm",status_code=201)
+def confirm_wallet_capsule(cid:str,data:WalletConfirmation,user=Depends(current_user)):
+    tx_hash=data.tx_hash.lower()
+    with db() as conn:
+        current=query(conn,"SELECT * FROM capsules WHERE id=? AND owner_id=?",(cid,user["id"])).fetchone()
+        if current:
+            if current["tx_hash"]==tx_hash and current["registrar"]: return metadata(current)
+            raise HTTPException(409,"Capsule already sealed")
+        r=draft_owned(conn,cid,user)
+        active_registry(r)
+        if not hmac.compare_digest(digest(r["cipher"]),r["commitment"]): raise HTTPException(409,"Draft commitment mismatch")
+        payload={k:r[k] for k in ("id","commitment","unlock_at","registrar")} | {"tx_hash":tx_hash}
+        result=chain_call("confirm",payload)
+        if not result["valid"]: raise HTTPException(409,result["detail"])
+        query(conn,"INSERT INTO capsules(id,owner_id,title,cipher,commitment,unlock_at,created_at,tx_hash,chain_id,contract,registrar) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",(r["id"],r["owner_id"],r["title"],r["cipher"],r["commitment"],r["unlock_at"],r["created_at"],tx_hash,r["chain_id"],r["contract"],r["registrar"]))
+        query(conn,"DELETE FROM wallet_drafts WHERE id=? AND owner_id=?",(cid,user["id"]))
+        return metadata(owned(conn,cid,user))
 
 # No echoed validation payload (messages/passwords) in errors.
 from fastapi.exceptions import RequestValidationError
