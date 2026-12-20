@@ -1,4 +1,4 @@
-"""ChronoVault V0.3: trusted off-chain encrypted vault + optional local chain."""
+"""ChronoVault V0.4: trusted off-chain encrypted vault + optional local chain."""
 import base64
 import binascii
 import hashlib
@@ -25,7 +25,13 @@ ROOT = Path(__file__).resolve().parents[1]
 DATABASE = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'chronovault.db'}")
 PG = DATABASE.startswith(("postgres://", "postgresql://"))
 CHAIN = bool(os.getenv("CHRONO_CONTRACT_ADDRESS"))
+PRODUCTION = os.getenv("ENVIRONMENT") == "production"
+if PRODUCTION and (not PG or CHAIN):
+    raise RuntimeError("Public demo requires PostgreSQL and must not expose the local development chain.")
 KEY = os.getenv("CHRONO_ENCRYPTION_KEY")
+SECRET = os.getenv("CHRONO_ENCRYPTION_SECRET", "")
+if not KEY and len(SECRET) >= 32:
+    KEY = base64.urlsafe_b64encode(hashlib.sha256(SECRET.encode()).digest()).decode()
 if not KEY:
     raise RuntimeError("Set CHRONO_ENCRYPTION_KEY before starting the vault. Never commit it.")
 FERNET = Fernet(KEY.encode())
@@ -82,6 +88,8 @@ def init_db():
                 for column,kind in fields:
                     if column not in existing: query(conn,f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
         query(conn,"CREATE INDEX IF NOT EXISTS idx_capsules_recipient ON capsules(recipient_id)")
+        query(conn,"CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), capsule_id TEXT NOT NULL REFERENCES capsules(id), kind TEXT NOT NULL, created_at BIGINT NOT NULL, read_at BIGINT)")
+        query(conn,"CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id,created_at)")
 
 
 @asynccontextmanager
@@ -89,7 +97,7 @@ async def lifespan(app):
     init_db()
     yield
 
-app = FastAPI(title="ChronoVault", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="ChronoVault", version="0.4.0", lifespan=lifespan)
 
 # Bound the request before JSON decoding, including chunked requests.
 MAX_BODY = 8 * 1024 * 1024
@@ -130,6 +138,7 @@ async def headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -194,7 +203,7 @@ class CapsuleInput(BaseModel):
 
 @app.get("/api/v1/health")
 def health():
-    return {"status":"ok","version":"0.3.0","storage":"postgresql" if PG else "sqlite","chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
+    return {"status":"ok","version":"0.4.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
 
 @app.post("/api/v1/register",status_code=201)
 def register(data:Register):
@@ -276,6 +285,38 @@ def capsules(user=Depends(current_user)):
     with db() as conn:
         return [metadata(r,user["id"]) for r in query(conn,"SELECT * FROM capsules WHERE owner_id=? OR recipient_id=? ORDER BY created_at DESC",(user["id"],user["id"])).fetchall()]
 
+@app.get("/api/v1/notifications")
+def notifications(user=Depends(current_user)):
+    uid=user["id"]
+    now=int(time.time())
+    with db() as conn:
+        records=query(conn,"SELECT id,owner_id,unlock_at FROM capsules WHERE owner_id=? OR recipient_id=?",(uid,uid)).fetchall()
+        for row in records:
+            kinds=["sealed" if row["owner_id"]==uid else "received"]
+            if now>=row["unlock_at"]: kinds.append("release_due")
+            for kind in kinds:
+                nid=digest(f"{uid}:{row['id']}:{kind}")
+                query(conn,"INSERT INTO notifications(id,user_id,capsule_id,kind,created_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",(nid,uid,row["id"],kind,now))
+        return [dict(r) for r in query(conn,"SELECT n.id,n.capsule_id,n.kind,n.created_at,n.read_at,c.title FROM notifications n JOIN capsules c ON c.id=n.capsule_id WHERE n.user_id=? ORDER BY n.created_at DESC,n.id DESC",(uid,)).fetchall()]
+
+@app.post("/api/v1/notifications/read-all",status_code=204)
+def read_all_notifications(user=Depends(current_user)):
+    with db() as conn:
+        query(conn,"UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL",(int(time.time()),user["id"]))
+
+@app.post("/api/v1/notifications/{nid}/read",status_code=204)
+def read_notification(nid:str,user=Depends(current_user)):
+    with db() as conn:
+        row=query(conn,"SELECT id FROM notifications WHERE id=? AND user_id=?",(nid,user["id"])).fetchone()
+        if not row: raise HTTPException(404,"Notification not found")
+        query(conn,"UPDATE notifications SET read_at=? WHERE id=? AND user_id=? AND read_at IS NULL",(int(time.time()),nid,user["id"]))
+
+@app.get("/api/v1/history")
+def transaction_history(user=Depends(current_user)):
+    with db() as conn:
+        rows=query(conn,"SELECT * FROM capsules WHERE (owner_id=? OR recipient_id=?) AND tx_hash IS NOT NULL ORDER BY created_at DESC",(user["id"],user["id"])).fetchall()
+        return [metadata(r,user["id"]) for r in rows]
+
 @app.post("/api/v1/capsules",status_code=201)
 def create(data:CapsuleInput,user=Depends(current_user)):
     cid=secrets.token_hex(32)
@@ -351,6 +392,7 @@ def recover_wallet(message,signature):
 
 @app.post("/api/v1/wallet/challenge")
 def wallet_challenge(data:WalletChallenge,user=Depends(current_user)):
+    if PRODUCTION: raise HTTPException(503,"Wallet connection is disabled in the public demo")
     address=data.address.lower()
     if address=="0x"+"0"*40: raise HTTPException(422,"Invalid wallet address")
     if user["wallet_address"] and address!=user["wallet_address"]:
@@ -367,6 +409,7 @@ def wallet_challenge(data:WalletChallenge,user=Depends(current_user)):
 
 @app.post("/api/v1/wallet/verify")
 def wallet_verify(data:WalletProof,user=Depends(current_user)):
+    if PRODUCTION: raise HTTPException(503,"Wallet connection is disabled in the public demo")
     with db() as conn:
         challenge=query(conn,"SELECT * FROM wallet_challenges WHERE user_id=? AND nonce=? AND used=0 AND expires>?",(user["id"],data.nonce,int(time.time()))).fetchone()
         if not challenge: raise HTTPException(400,"Challenge expired or already used. Request a new one.")

@@ -4,7 +4,7 @@
 
 ChronoVault is an independently implemented blockchain-based digital time capsule portfolio project. It combines an encrypted, account-private text vault with an immutable Solidity registry.
 
-## V0.3 working scope
+## V0.4 working scope
 - Register, sign in and sign out; privately list, create, verify and open capsules with encrypted text and attachments.
 - Responsive React TypeScript dashboard with countdowns, filters and authenticated capsule details.
 - FastAPI backend, SQLite for development and PostgreSQL-compatible schema.
@@ -65,6 +65,12 @@ flowchart LR
 
 The development service holds the encryption key. Service-sealed capsules use its development signer; wallet-sealed capsules use the verified wallet, with the registrar stored per capsule. A malicious administrator with the key can decrypt early, so this does not provide trustless time-lock encryption. Local-chain records are not independent or permanent public blockchain proof, and a local chain reset invalidates its old receipts. A failed database write after a successful chain transaction can leave an orphan on-chain commitment. Wallet signing is supported on the local network only. The V0.3 encrypted envelope does not change existing V0.1/V0.2 ciphertext or commitments: additive schema migration preserves their original decryption format. Attachments are checked for allowed extensions, file headers and sizes but are not malware-scanned. Recipients can see the capsule title, number of attachments and release date before unlock; not attachment filenames or contents. Sharing is fixed at sealing; recipient account verification/recovery and revocation policies remain future work.
 
+## V0.4 activity and public-demo preparation
+
+Notifications are generated when an authenticated user fetches their activity feed. They cover sealing, receiving a capsule, and reaching its scheduled release time. The UI refreshes the feed every 30 seconds while signed in. Read status is persisted per account; these are in-app reminders, not email or background push notifications. A release reminder does not attest that a blockchain check succeeded. Transaction history contains only stored anchored capsule receipts visible to their owner or registered recipient; use Verify integrity for a live local-chain check.
+
+The Dockerfile prepares a single FastAPI/React public-demo container. It requires private PostgreSQL via `DATABASE_URL` and a stable `CHRONO_ENCRYPTION_SECRET` of at least 32 randomly generated characters (or an existing valid Fernet `CHRONO_ENCRYPTION_KEY`). Never rotate or lose this key without migrating and backing up encrypted data. The public demonstration refuses local-chain configuration and disables wallet linking. It is explicitly unanchored and must use fictional data only. No real wallet funds or sensitive content should be supplied. The container definition is not a live deployment; resource quotas, abuse controls and deployment smoke checks are still needed before public exposure.
+
 ## Tests
 
 ```bash
@@ -83,7 +89,8 @@ The integration test uses a disposable SQLite database, a separate localhost cha
 - Later: public testnet configuration and manual MetaMask extension verification.
 - V0.3: Encrypted file uploads, registered recipient sharing, authenticated post-unlock download, and legacy format compatibility.
 - Later: recovery and stronger key-management design.
-- V0.4: Notifications, transaction history, abuse prevention, accessibility and deployment hardening.
+- V0.4: Private in-app notifications, read status, stored blockchain receipt history, and a public-demo container definition.
+- Later: abuse prevention, accessibility review, and live deployment validation.
 - V1.0: Portfolio demo and release verification. Independent security review before handling sensitive data.
 
 No original group-project code or assets are used.

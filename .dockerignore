@@ -1,0 +1,11 @@
+.git
+.env
+.chain
+.venv
+**/node_modules
+**/__pycache__
+frontend/dist
+test-results
+artifacts
+*.db
+*.db-*

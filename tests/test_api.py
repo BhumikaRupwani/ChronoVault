@@ -33,6 +33,38 @@ class VaultTests(unittest.TestCase):
         r=self.client.post("/api/v1/register",json={"email":f"{label}-{time.time_ns()}@test.invalid","name":"Fictional "+label,"password":"TestOnly123!x"})
         self.assertEqual(r.status_code,201,r.text)
         return {"Authorization":"Bearer "+r.json()["token"]}
+    def test_private_notifications_and_history(self):
+        third=self.signup("unrelated")
+        email=self.client.get("/api/v1/me",headers=self.other).json()["email"]
+        r=self.client.post("/api/v1/capsules",headers=self.user,json={"title":"Activity fixture","message":"Fictional","recipient_email":email,"unlock_at":datetime.fromtimestamp(time.time()+120,timezone.utc).isoformat()})
+        self.assertEqual(r.status_code,201,r.text)
+        cap=r.json()
+        endpoint="/api/v1/notifications"
+        owner=self.client.get(endpoint,headers=self.user).json()
+        receiver=self.client.get(endpoint,headers=self.other).json()
+        self.assertEqual([n["kind"] for n in owner],["sealed"])
+        self.assertEqual([n["kind"] for n in receiver],["received"])
+        self.assertEqual(self.client.get(endpoint,headers=self.user).json(),owner)
+        self.assertEqual(self.client.get(endpoint,headers=third).json(),[])
+        self.assertEqual(self.client.post(f"{endpoint}/{owner[0]['id']}/read",headers=self.other).status_code,404)
+        self.assertEqual(self.client.post(f"{endpoint}/{owner[0]['id']}/read",headers=self.user).status_code,204)
+        self.assertIsNotNone(self.client.get(endpoint,headers=self.user).json()[0]["read_at"])
+        with patch("backend.main.time.time",return_value=cap["unlock_at"]+1):
+            for headers in (self.user,self.other):
+                items=self.client.get(endpoint,headers=headers).json()
+                self.assertEqual(len(items),2)
+                self.assertIn("release_due",[n["kind"] for n in items])
+                self.assertEqual(self.client.get(endpoint,headers=headers).json(),items)
+                self.assertEqual(self.client.post(endpoint+"/read-all",headers=headers).status_code,204)
+                self.assertTrue(all(n["read_at"] is not None for n in self.client.get(endpoint,headers=headers).json()))
+        for headers in (self.user,self.other):
+            history=self.client.get("/api/v1/history",headers=headers).json()
+            self.assertEqual(len(history),int(CHAIN))
+            if CHAIN: self.assertEqual(history[0]["tx_hash"],cap["tx_hash"])
+        self.assertEqual(self.client.get("/api/v1/history",headers=third).json(),[])
+        self.assertEqual(self.client.get(endpoint).status_code,401)
+        self.assertEqual(self.client.get("/api/v1/history").status_code,401)
+
     def test_full_lifecycle(self):
         p={"title":"Fixture capsule","message":"Private fictional message","unlock_at":datetime.fromtimestamp(time.time()+15,timezone.utc).isoformat()}
         r=self.client.post("/api/v1/capsules",headers=self.user,json=p)
