@@ -4,6 +4,13 @@
 
 ChronoVault is an independently implemented blockchain-based digital time capsule portfolio project. It combines an encrypted, account-private text vault with an immutable Solidity registry.
 
+## Capsule organization and export
+
+- Search, filter and sort capsule titles. Set a private category or favorite from capsule details; these account-specific preferences never modify the encrypted capsule or on-chain commitment, and shared recipients have independent labels.
+- Scheduled release countdowns update every second and show elapsed time. The browser clock is informational; the server and optional blockchain still enforce the actual release.
+- After a successful release, download the complete capsule as a ZIP containing the message, receipt metadata and any attachments. The archive is decrypted, so store it securely. ZIP access performs the same authorization, integrity and release checks as individual attachments.
+- Email notifications are not configured; in-app notifications and calendar reminders remain available. Hosted preview limits still apply.
+
 ## V0.9 working scope
 - Register, sign in and sign out; privately list, create, verify and open capsules with encrypted text and attachments.
 - Responsive React TypeScript dashboard with countdowns, filters and authenticated capsule details.

@@ -1,5 +1,5 @@
-import os,json,urllib.request
-from datetime import datetime,timedelta
+import os,json,urllib.request,io,zipfile
+from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from playwright.sync_api import sync_playwright,expect
 BASE=os.getenv("CHRONO_TEST_URL","http://127.0.0.1:8200")
@@ -97,6 +97,12 @@ with sync_playwright() as p:
     modal=page.get_by_role("dialog")
     expect(modal.get_by_text("Transaction hash",exact=True)).to_be_visible()
     expect(modal.get_by_role("button",name="Open capsule")).to_be_disabled()
+    expect(modal.get_by_role("button",name="Download capsule ZIP")).to_have_count(0)
+    expect(modal.get_by_role("progressbar")).to_be_visible()
+    modal.get_by_label("Category",exact=True).select_option("Goals")
+    modal.get_by_label("Favorite capsule").check()
+    modal.get_by_role("button",name="Save organization").click()
+    expect(modal.get_by_text("Saved to your account")).to_be_visible()
     with page.expect_download() as exported:
         modal.get_by_role("button",name="Add release reminder to calendar").click()
     reminder=exported.value
@@ -105,8 +111,17 @@ with sync_playwright() as p:
     assert "BEGIN:VCALENDAR" in text and "DTSTART:" in text and "A letter to the future" not in text
     expect(modal).not_to_contain_text("memory.pdf")
     modal.get_by_role("button",name="Verify integrity").click()
-    expect(modal.get_by_role("status")).to_contain_text("On-chain commitment and timestamp match",timeout=45000)
+    expect(modal.get_by_text("Verified: On-chain commitment and timestamp match")).to_be_visible(timeout=45000)
     modal.get_by_role("button",name="Close").click()
+    page.get_by_role("button",name="Favorites",exact=True).click()
+    page.get_by_label("Filter by category").select_option("Goals")
+    expect(card).to_be_visible()
+    page.get_by_label("Filter by category").select_option("Education")
+    expect(page.get_by_text("No matching capsules")).to_be_visible()
+    page.get_by_role("button",name="Reset filters").click()
+    expect(card).to_be_visible()
+    page.reload(wait_until="networkidle")
+    expect(card).to_contain_text("Goals")
     page.get_by_role("button",name="Connect wallet",exact=True).click()
     wallet_dialog=page.get_by_role("dialog",name="Connect your wallet")
     wallet_dialog.get_by_role("button",name="Connect & verify wallet").click()
@@ -179,6 +194,8 @@ with sync_playwright() as p:
     received.click()
     info=page.get_by_role("dialog")
     expect(info).to_contain_text("Received from another account")
+    expect(info.get_by_label("Category",exact=True)).to_have_value("Other")
+    expect(info.get_by_label("Favorite capsule")).not_to_be_checked()
     expect(info.get_by_role("button",name="Open capsule")).to_be_disabled()
     expect(info).not_to_contain_text("memory.pdf")
     info.get_by_role("button",name="Close").click()
@@ -211,6 +228,25 @@ with sync_playwright() as p:
     auth.get_by_role("button",name="Sign in",exact=True).click()
     expect(page.get_by_role("heading",name="Welcome, Fictional")).to_be_visible()
     expect(page.locator(".capsule-card").filter(has_text="A letter to the future")).to_be_visible()
+    # Create a short-lived synthetic capsule through the real local API.
+    session=page.evaluate("sessionStorage.getItem('chronovault-token')")
+    created=page.request.post(BASE+"/api/v1/capsules",headers={"Authorization":"Bearer "+session},data={"title":"Archive fixture","message":"Synthetic archive contents","unlock_at":(datetime.now(timezone.utc)+timedelta(seconds=12)).isoformat()})
+    assert created.status==201,created.text()
+    rpc("evm_increaseTime",[30]);rpc("evm_mine",[])
+    page.reload(wait_until="networkidle")
+    archive_card=page.locator(".capsule-card").filter(has_text="Archive fixture")
+    expect(archive_card).to_be_visible()
+    archive_card.click()
+    archive_dialog=page.get_by_role("dialog",name="Archive fixture")
+    expect(archive_dialog.get_by_role("button",name="Open capsule")).to_be_enabled(timeout=25000)
+    archive_dialog.get_by_role("button",name="Open capsule").click()
+    expect(archive_dialog.get_by_text("Synthetic archive contents")).to_be_visible(timeout=15000)
+    with page.expect_download() as download_info:
+        archive_dialog.get_by_role("button",name="Download capsule ZIP").click()
+    archive_download=download_info.value
+    assert archive_download.suggested_filename=="chronovault-capsule.zip"
+    with zipfile.ZipFile(archive_download.path()) as bundle:
+        assert bundle.read("message.txt")==b"Synthetic archive contents"
     assert not errors,errors
     browser.close()
     print("Browser: registration, capsule sealing, real transaction receipt, integrity verification, locked access, mobile; wallet wrong-chain, verified signature, rejected transaction recovery, wallet receipt; attachment selection and shared recipient lock passed")

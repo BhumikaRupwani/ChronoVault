@@ -3,6 +3,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
@@ -11,6 +12,8 @@ import secrets
 import sqlite3
 import subprocess
 import time
+import zipfile
+from typing import Literal
 from threading import Lock
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
@@ -98,6 +101,7 @@ def init_db():
                 for column,kind in fields:
                     if column not in existing: query(conn,f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
         query(conn,"CREATE INDEX IF NOT EXISTS idx_capsules_recipient ON capsules(recipient_id)")
+        query(conn,"CREATE TABLE IF NOT EXISTS capsule_preferences (user_id TEXT NOT NULL REFERENCES users(id), capsule_id TEXT NOT NULL REFERENCES capsules(id), category TEXT NOT NULL DEFAULT 'Other', favorite INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,capsule_id))")
         query(conn,"CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), capsule_id TEXT NOT NULL REFERENCES capsules(id), kind TEXT NOT NULL, created_at BIGINT NOT NULL, read_at BIGINT)")
         query(conn,"CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id,created_at)")
         query(conn,"CREATE TABLE IF NOT EXISTS recovery_codes (user_id TEXT PRIMARY KEY REFERENCES users(id), code_digest TEXT NOT NULL, created_at BIGINT NOT NULL)")
@@ -428,7 +432,19 @@ def pack_capsule(data,cid,user,wallet=False):
 @app.get("/api/v1/capsules")
 def capsules(user=Depends(current_user)):
     with db() as conn:
-        return [metadata(r,user["id"]) for r in query(conn,"SELECT id,owner_id,recipient_id,title,commitment,unlock_at,created_at,tx_hash,chain_id,contract,registrar,attachment_count FROM capsules WHERE owner_id=? OR recipient_id=? ORDER BY created_at DESC",(user["id"],user["id"])).fetchall()]
+        return [metadata(r,user["id"]) | {"category":r["category"],"favorite":bool(r["favorite"])} for r in query(conn,"SELECT c.id,c.owner_id,c.recipient_id,c.title,c.commitment,c.unlock_at,c.created_at,c.tx_hash,c.chain_id,c.contract,c.registrar,c.attachment_count,COALESCE(p.category,'Other') AS category,COALESCE(p.favorite,0) AS favorite FROM capsules c LEFT JOIN capsule_preferences p ON p.capsule_id=c.id AND p.user_id=? WHERE c.owner_id=? OR c.recipient_id=? ORDER BY c.created_at DESC",(user["id"],user["id"],user["id"])).fetchall()]
+
+class CapsulePreferences(BaseModel):
+    category: Literal["Personal","Goals","Memories","Education","Other"]
+    favorite: bool
+
+@app.put("/api/v1/capsules/{cid}/preferences")
+def set_capsule_preferences(cid:str,data:CapsulePreferences,user=Depends(current_user)):
+    with db() as conn:
+        owned(conn,cid,user)
+        query(conn,"INSERT INTO capsule_preferences(user_id,capsule_id,category,favorite) VALUES(?,?,?,?) ON CONFLICT(user_id,capsule_id) DO UPDATE SET category=excluded.category,favorite=excluded.favorite",(user["id"],cid,data.category,int(data.favorite)))
+    return data.model_dump()
+
 
 @app.get("/api/v1/notifications")
 def notifications(user=Depends(current_user)):
@@ -520,6 +536,21 @@ def get_attachment(cid:str,index:int,user=Depends(current_user)):
         f=payload["attachments"][index]
         content=base64.b64decode(f["data"],validate=True)
         return Response(content,media_type="application/octet-stream",headers={"Content-Disposition":f"attachment; filename*=UTF-8''{quote(f['name'],safe='')}","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
+
+@app.get("/api/v1/capsules/{cid}/archive")
+def download_archive(cid:str,user=Depends(current_user)):
+    with db() as conn:
+        row=owned(conn,cid,user)
+        payload=release_payload(row,user)
+        buffer=io.BytesIO()
+        with zipfile.ZipFile(buffer,"w",compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("message.txt",payload["message"])
+            archive.writestr("capsule.json",json.dumps({"title":payload["title"],"unlock_at":row["unlock_at"],"commitment":row["commitment"],"tx_hash":row["tx_hash"]},ensure_ascii=False,indent=2))
+            for i,f in enumerate(payload["attachments"],1):
+                # A numbered, normalized basename prevents traversal, duplicate names and platform-reserved paths.
+                safe=re.sub(r"[^A-Za-z0-9._-]","_",f["name"])[:150].strip(".") or "file"
+                archive.writestr(f"attachments/{i:02d}-{safe}",base64.b64decode(f["data"],validate=True))
+        return Response(buffer.getvalue(),media_type="application/zip",headers={"Content-Disposition":'attachment; filename="chronovault-capsule.zip"',"Cache-Control":"no-store"})
 
 class WalletChallenge(BaseModel):
     address: str = Field(pattern=r"^0x[0-9a-fA-F]{40}$")

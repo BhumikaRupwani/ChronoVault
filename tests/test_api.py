@@ -1,5 +1,5 @@
 """Test only a disposable database and localhost chain."""
-import os,tempfile,time,unittest,json,urllib.request,subprocess,base64
+import os,tempfile,time,unittest,json,urllib.request,subprocess,base64,io,zipfile
 from datetime import datetime,timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -295,6 +295,15 @@ class VaultTests(unittest.TestCase):
         recipient=self.client.get("/api/v1/capsules",headers=self.other).json()[0]
         self.assertEqual(recipient["access"],"recipient");self.assertEqual(recipient["id"],cid)
         self.assertNotIn("recipient_id",recipient)
+        prefs=f"/api/v1/capsules/{cid}/preferences"
+        self.assertEqual(self.client.put(prefs,json={"category":"Goals","favorite":True},headers=self.user).status_code,200)
+        self.assertEqual(self.client.put(prefs,json={"category":"Memories","favorite":False},headers=self.other).status_code,200)
+        self.assertEqual(self.client.put(prefs,json={"category":"Personal","favorite":True},headers=outsider).status_code,404)
+        self.assertEqual(self.client.put(prefs,json={"category":"invalid","favorite":True},headers=self.user).status_code,422)
+        for headers,category,favorite in ((self.user,"Goals",True),(self.other,"Memories",False)):
+            listed=self.client.get("/api/v1/capsules",headers=headers).json()[0]
+            self.assertEqual((listed["category"],listed["favorite"]),(category,favorite))
+            self.assertEqual((listed["commitment"],listed["unlock_at"]),(c["commitment"],c["unlock_at"]))
         self.assertEqual(self.client.get("/api/v1/capsules",headers=outsider).json(),[])
         with db() as conn:
             row=query(conn,"SELECT cipher FROM capsules WHERE id=?",(cid,)).fetchone()
@@ -302,7 +311,10 @@ class VaultTests(unittest.TestCase):
         for headers in (self.user,self.other):
             self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/open",headers=headers).status_code,423)
             self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/attachments/0",headers=headers).status_code,423)
+            self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/archive",headers=headers).status_code,423)
         self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/attachments/0",headers=outsider).status_code,404)
+        self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/archive",headers=outsider).status_code,404)
+        self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/archive").status_code,401)
         if CHAIN:
             rpc("evm_increaseTime",[30]);rpc("evm_mine",[])
         with patch("backend.main.time.time",return_value=c["unlock_at"]+1):
@@ -315,11 +327,19 @@ class VaultTests(unittest.TestCase):
                 self.assertEqual(download.content,raw)
                 self.assertEqual(download.headers["cache-control"],"no-store")
                 self.assertTrue(download.headers["content-disposition"].startswith("attachment;"))
+                exported=self.client.get(f"/api/v1/capsules/{cid}/archive",headers=headers)
+                self.assertEqual(exported.status_code,200,exported.text[:400] if exported.status_code!=200 else "")
+                self.assertEqual(exported.headers["cache-control"],"no-store")
+                with zipfile.ZipFile(io.BytesIO(exported.content)) as z:
+                    self.assertEqual(z.read("message.txt"),b"Synthetic secret")
+                    self.assertEqual(z.read("attachments/01-memory.pdf"),raw)
+                    self.assertEqual(json.loads(z.read("capsule.json"))["commitment"],c["commitment"])
             self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/open",headers=outsider).status_code,404)
             # A tampered recipient index cannot authorize decryption.
             outsider_id=self.client.get("/api/v1/me",headers=outsider).json()["id"]
             with db() as conn: query(conn,"UPDATE capsules SET recipient_id=? WHERE id=?",(outsider_id,cid))
             self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/open",headers=outsider).status_code,409)
+            self.assertEqual(self.client.get(f"/api/v1/capsules/{cid}/archive",headers=outsider).status_code,409)
     def test_attachment_validation(self):
         p={"title":"Invalid file fixture","message":"fictional","unlock_at":datetime.fromtimestamp(time.time()+180,timezone.utc).isoformat()}
         file={"name":"bad.pdf","media_type":"application/pdf","data":base64.b64encode(b"not PDF").decode()}
