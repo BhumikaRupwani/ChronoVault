@@ -1,4 +1,4 @@
-"""ChronoVault V0.8: trusted off-chain encrypted vault + optional local chain."""
+"""ChronoVault V0.9: trusted off-chain encrypted vault + optional local chain."""
 import base64
 import binascii
 import hashlib
@@ -28,7 +28,15 @@ DATABASE = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'chronovault.db'}")
 PG = DATABASE.startswith(("postgres://", "postgresql://"))
 CHAIN = bool(os.getenv("CHRONO_CONTRACT_ADDRESS"))
 PRODUCTION = os.getenv("ENVIRONMENT") == "production"
-if PRODUCTION and (not PG or CHAIN):
+CHAIN_MODE = os.getenv("CHRONO_CHAIN_MODE", "local-chain" if CHAIN else "unanchored")
+CHAIN_ID = {"local-chain":31337,"sepolia":11155111,"unanchored":None}.get(CHAIN_MODE)
+if CHAIN_MODE not in ("local-chain","sepolia","unanchored") or CHAIN != (CHAIN_ID is not None):
+    raise RuntimeError("Invalid chain mode or missing registry address")
+if CHAIN and not re.fullmatch(r"0x[0-9a-fA-F]{40}",os.environ["CHRONO_CONTRACT_ADDRESS"]):
+    raise RuntimeError("Invalid registry address")
+if CHAIN_MODE=="sepolia" and PRODUCTION and not os.getenv("CHRONO_SEPOLIA_RPC_URL","").startswith("https://"):
+    raise RuntimeError("Configure an HTTPS Sepolia RPC endpoint")
+if PRODUCTION and (not PG or CHAIN_MODE=="local-chain"):
     raise RuntimeError("Public demo requires PostgreSQL and must not expose the local development chain.")
 KEY = os.getenv("CHRONO_ENCRYPTION_KEY")
 SECRET = os.getenv("CHRONO_ENCRYPTION_SECRET", "")
@@ -100,7 +108,7 @@ async def lifespan(app):
     init_db()
     yield
 
-app = FastAPI(title="ChronoVault", version="0.8.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
+app = FastAPI(title="ChronoVault", version="0.9.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
 
 # Bound the request before JSON decoding, including chunked requests.
 MAX_BODY = 8 * 1024 * 1024
@@ -141,9 +149,9 @@ def demo_quota(conn, user_id=None):
         if query(conn,"SELECT COUNT(*) AS n FROM users").fetchone()["n"]>=DEMO_USERS:
             raise HTTPException(429,"Demo account limit reached")
     else:
-        if query(conn,"SELECT COUNT(*) AS n FROM capsules WHERE owner_id=?",(user_id,)).fetchone()["n"]>=DEMO_PER_USER:
+        if query(conn,"SELECT (SELECT COUNT(*) FROM capsules WHERE owner_id=?) + (SELECT COUNT(*) FROM wallet_drafts WHERE owner_id=?) AS n",(user_id,user_id)).fetchone()["n"]>=DEMO_PER_USER:
             raise HTTPException(429,"Demo accounts can seal up to five capsules")
-        if query(conn,"SELECT COUNT(*) AS n FROM capsules").fetchone()["n"]>=DEMO_CAPSULES:
+        if query(conn,"SELECT (SELECT COUNT(*) FROM capsules) + (SELECT COUNT(*) FROM wallet_drafts) AS n").fetchone()["n"]>=DEMO_CAPSULES:
             raise HTTPException(429,"Demo capsule limit reached")
 
 def demo_email(email):
@@ -295,7 +303,7 @@ def health():
         with db() as conn: query(conn,"SELECT 1").fetchone()
     except Exception:
         raise HTTPException(503,"Vault storage unavailable")
-    return {"status":"ok","version":"0.8.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
+    return {"status":"ok","version":"0.9.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":CHAIN_MODE,"chain_id":CHAIN_ID,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
 
 @app.post("/api/v1/register",status_code=201)
 def register(data:Register):
@@ -363,7 +371,7 @@ def chain_call(command, payload):
         result=subprocess.run(["node","scripts/chain.mjs",command],cwd=ROOT,input=json.dumps(payload),capture_output=True,text=True,timeout=35,check=True)
         return json.loads(result.stdout)
     except (OSError,subprocess.SubprocessError,ValueError):
-        raise HTTPException(503,"Local blockchain unavailable. No time-lock bypass is allowed.")
+        raise HTTPException(503,"Configured blockchain unavailable. No time-lock bypass is allowed.")
 
 def metadata(row, viewer):
     return {k:row[k] for k in ("id","title","commitment","unlock_at","created_at","tx_hash","chain_id","contract","registrar","attachment_count")} | {"status":"ready" if time.time()>=row["unlock_at"] else "locked","anchored":bool(row["tx_hash"]),"shared":bool(row["recipient_id"]),"access":"owner" if row["owner_id"]==viewer else "recipient"}
@@ -380,7 +388,7 @@ def media_matches(media,raw):
     if media=="image/webp": return len(raw)>=12 and raw[:4]==b"RIFF" and raw[8:12]==b"WEBP"
     return False
 
-def pack_capsule(data,cid,user):
+def pack_capsule(data,cid,user,wallet=False):
     title=data.title.strip()
     if not title or (not data.message.strip() and not data.attachments): raise HTTPException(422,"Add a title and a message or attachment")
     recipient=None
@@ -404,7 +412,7 @@ def pack_capsule(data,cid,user):
         attachments.append({"name":name,"media_type":file.media_type,"size":len(raw),"data":base64.b64encode(raw).decode("ascii")})
     current=time.time()
     if data.delay_seconds is not None:
-        if CHAIN and data.delay_seconds<60:
+        if CHAIN_MODE=="local-chain" and data.delay_seconds<60:
             raise HTTPException(422,"Local blockchain capsules require a countdown of at least one minute")
         unlock=math.ceil(current)+data.delay_seconds
     else:
@@ -412,6 +420,7 @@ def pack_capsule(data,cid,user):
         if unlock<current+2:
             raise HTTPException(422,"That date and time is too close or already past. Choose a future time, or use a countdown.")
 
+    if wallet and CHAIN_MODE=="sepolia" and unlock<current+299: raise HTTPException(422,"Allow at least five minutes for Sepolia confirmations")
     envelope={"version":2,"id":cid,"owner_id":user["id"],"recipient_id":recipient,"title":title,"unlock_at":unlock,"message":data.message,"attachments":attachments}
     cipher=FERNET.encrypt(json.dumps(envelope,ensure_ascii=False,separators=(",",":")).encode()).decode()
     return {"title":title,"recipient_id":recipient,"attachment_count":len(attachments),"unlock_at":unlock,"cipher":cipher,"commitment":digest(cipher)}
@@ -459,7 +468,7 @@ def create(data:CapsuleInput,user=Depends(current_user)):
         if data.recipient_email: demo_email(data.recipient_email)
     cid=secrets.token_hex(32)
     packed=pack_capsule(data,cid,user)
-    anchor=chain_call("seal",{"id":cid,"commitment":packed["commitment"],"unlock_at":packed["unlock_at"]}) if CHAIN else {}
+    anchor=chain_call("seal",{"id":cid,"commitment":packed["commitment"],"unlock_at":packed["unlock_at"]}) if CHAIN_MODE=="local-chain" else {}
     with db() as conn:
         demo_quota(conn,user["id"])
         query(conn,"INSERT INTO capsules(id,owner_id,title,cipher,commitment,unlock_at,created_at,tx_hash,chain_id,contract,recipient_id,payload_version,attachment_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",(cid,user["id"],packed["title"],packed["cipher"],packed["commitment"],packed["unlock_at"],int(time.time()),anchor.get("tx_hash"),anchor.get("chain_id"),anchor.get("contract"),packed["recipient_id"],2,packed["attachment_count"]))
@@ -471,7 +480,7 @@ def verify(cid:str,user=Depends(current_user)):
         r=owned(conn,cid,user)
         if not hmac.compare_digest(digest(r["cipher"]),r["commitment"]): return {"valid":False,"anchored":bool(r["tx_hash"]),"detail":"Stored ciphertext does not match its commitment"}
         if not r["tx_hash"]: return {"valid":True,"anchored":False,"detail":"Local ciphertext integrity confirmed; not yet blockchain anchored"}
-        if not CHAIN or r["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
+        active_registry(r)
         rec=chain_call("verify",{"id":cid,"registrar":r["registrar"]})
         valid=rec["commitment"]==r["commitment"] and rec["unlock_at"]==r["unlock_at"] and rec["registrar_matches"]
         return {"valid":valid,"anchored":True,"detail":"On-chain commitment and timestamp match" if valid else "On-chain record mismatch"}
@@ -480,7 +489,7 @@ def release_payload(r,user):
     if time.time()<r["unlock_at"]: raise HTTPException(423,"This capsule is still time-locked")
     if not hmac.compare_digest(digest(r["cipher"]),r["commitment"]): raise HTTPException(409,"Capsule integrity check failed")
     if r["tx_hash"]:
-        if not CHAIN or r["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
+        active_registry(r)
         rec=chain_call("verify",{"id":r["id"],"registrar":r["registrar"]})
         if rec["commitment"]!=r["commitment"] or rec["unlock_at"]!=r["unlock_at"] or not rec["registrar_matches"]: raise HTTPException(409,"On-chain commitment mismatch")
         if not rec["is_unlocked"]: raise HTTPException(423,"Blockchain clock has not reached the unlock time")
@@ -531,15 +540,15 @@ def recover_wallet(message,signature):
 
 @app.post("/api/v1/wallet/challenge")
 def wallet_challenge(data:WalletChallenge,user=Depends(current_user)):
-    if PRODUCTION: raise HTTPException(503,"Wallet connection is disabled in the public demo")
+    if PRODUCTION and CHAIN_MODE!="sepolia": raise HTTPException(503,"Wallet connection is disabled in the public demo")
     address=data.address.lower()
     if address=="0x"+"0"*40: raise HTTPException(422,"Invalid wallet address")
     if user["wallet_address"] and address!=user["wallet_address"]:
         raise HTTPException(409,"This account is already linked to a different wallet")
     nonce=secrets.token_hex(32)
     expiry=int(time.time())+300
-    origin=os.getenv("CHRONO_PUBLIC_ORIGIN","http://127.0.0.1:8200")
-    message=f"ChronoVault wallet ownership verification\nApplication: {origin}\nAccount: {user['id']}\nWallet: {address}\nLocal chain: 31337\nNonce: {nonce}\nExpires (UTC): {datetime.fromtimestamp(expiry,timezone.utc).isoformat()}\nThis signature links your wallet. It does not authorize a transaction or payment."
+    origin=os.getenv("CHRONO_PUBLIC_ORIGIN","https://chronovault-bhumika.onrender.com" if PRODUCTION else "http://127.0.0.1:8200")
+    message=f"ChronoVault wallet ownership verification\nApplication: {origin}\nAccount: {user['id']}\nWallet: {address}\nChain ID: {CHAIN_ID or 31337}\nNonce: {nonce}\nExpires (UTC): {datetime.fromtimestamp(expiry,timezone.utc).isoformat()}\nThis signature links your wallet. It does not authorize a transaction or payment."
     with db() as conn:
         existing=query(conn,"SELECT user_id FROM wallet_links WHERE address=?",(address,)).fetchone()
         if existing and existing["user_id"]!=user["id"]: raise HTTPException(409,"Wallet is already linked to an account")
@@ -548,7 +557,7 @@ def wallet_challenge(data:WalletChallenge,user=Depends(current_user)):
 
 @app.post("/api/v1/wallet/verify")
 def wallet_verify(data:WalletProof,user=Depends(current_user)):
-    if PRODUCTION: raise HTTPException(503,"Wallet connection is disabled in the public demo")
+    if PRODUCTION and CHAIN_MODE!="sepolia": raise HTTPException(503,"Wallet connection is disabled in the public demo")
     with db() as conn:
         challenge=query(conn,"SELECT * FROM wallet_challenges WHERE user_id=? AND nonce=? AND used=0 AND expires>?",(user["id"],data.nonce,int(time.time()))).fetchone()
         if not challenge: raise HTTPException(400,"Challenge expired or already used. Request a new one.")
@@ -569,7 +578,7 @@ def draft_owned(conn,cid,user):
     return r
 
 def active_registry(row):
-    if not CHAIN or row["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
+    if not CHAIN or row["chain_id"]!=CHAIN_ID or row["contract"].lower()!=os.getenv("CHRONO_CONTRACT_ADDRESS","").lower(): raise HTTPException(503,"Original blockchain registry unavailable")
 
 @app.get("/api/v1/wallet/drafts")
 def drafts(user=Depends(current_user)):
@@ -579,13 +588,15 @@ def drafts(user=Depends(current_user)):
 @app.post("/api/v1/wallet/drafts",status_code=201)
 def prepare_wallet_capsule(data:CapsuleInput,user=Depends(current_user)):
     if not user["wallet_address"]: raise HTTPException(403,"Link a wallet first")
-    if not CHAIN: raise HTTPException(503,"Local blockchain is not configured")
+    if not CHAIN: raise HTTPException(503,"Blockchain is not configured")
+    if data.recipient_email: demo_email(data.recipient_email)
     cid=secrets.token_hex(32)
-    packed=pack_capsule(data,cid,user)
+    packed=pack_capsule(data,cid,user,wallet=True)
     if packed["unlock_at"]<time.time()+59: raise HTTPException(422,"Choose an unlock time at least one minute ahead for wallet confirmation")
     payload={"id":cid,"commitment":packed["commitment"],"unlock_at":packed["unlock_at"]}
     tx=chain_call("prepare",payload)
     with db() as conn:
+        demo_quota(conn,user["id"])
         query(conn,"INSERT INTO wallet_drafts(id,owner_id,title,cipher,commitment,unlock_at,created_at,registrar,chain_id,contract,recipient_id,payload_version,attachment_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",(cid,user["id"],packed["title"],packed["cipher"],payload["commitment"],payload["unlock_at"],int(time.time()),user["wallet_address"],tx["chain_id"],tx["to"],packed["recipient_id"],2,packed["attachment_count"]))
         return draft_out(draft_owned(conn,cid,user)) | {"transaction":tx}
 

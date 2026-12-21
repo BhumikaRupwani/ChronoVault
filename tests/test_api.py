@@ -65,6 +65,24 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(self.client.get(endpoint).status_code,401)
         self.assertEqual(self.client.get("/api/v1/history").status_code,401)
 
+    @unittest.skipIf(CHAIN,"Uses unanchored test database with mocked Sepolia adapter")
+    def test_sepolia_public_mode(self):
+        from backend import main
+        address=fixture(which="sepolia")["address"]
+        contract="0x"+"b"*40
+        with patch.object(main,"PRODUCTION",True),patch.object(main,"CHAIN",True),patch.object(main,"CHAIN_MODE","sepolia"),patch.object(main,"CHAIN_ID",11155111),patch.object(main,"DEMO_PER_USER",2),patch.object(main,"rate_allowed",return_value=True),patch.dict(os.environ,{"CHRONO_CONTRACT_ADDRESS":contract}),patch.object(main,"chain_call",return_value={"chain_id":11155111,"to":contract,"data":"0x1234"}) as chain:
+            self.link(self.user,address,lambda m:fixture(m,"sepolia")["signature"])
+            body={"title":"Fictional Sepolia","message":"Fixture","delay_seconds":10}
+            r=self.client.post("/api/v1/capsules",headers=self.user,json=body)
+            self.assertEqual(r.status_code,201,r.text)
+            self.assertFalse(r.json()["anchored"])
+            chain.assert_not_called()
+            self.assertEqual(self.client.post("/api/v1/wallet/drafts",headers=self.user,json=body).status_code,422)
+            r=self.client.post("/api/v1/wallet/drafts",headers=self.user,json=body|{"delay_seconds":600})
+            self.assertEqual(r.status_code,201,r.text)
+            self.assertEqual(r.json()["chain_id"],11155111)
+            self.assertEqual(self.client.post("/api/v1/capsules",headers=self.user,json=body).status_code,429)
+
     @unittest.skipIf(CHAIN,"Public demo is intentionally unanchored")
     def test_public_demo_limits(self):
         from backend import main

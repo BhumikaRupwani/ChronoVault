@@ -1,18 +1,20 @@
 {
   "name": "chronovault",
-  "version": "0.8.0",
-  "description": "Encrypted digital time capsule, local Solidity registry",
+  "version": "0.9.0",
+  "description": "Encrypted digital time capsule with optional Solidity testnet registry",
   "scripts": {
     "compile": "node scripts/compile.mjs",
-    "test:contract": "npm run compile && node tests/test_contract.mjs"
+    "test:contract": "npm run compile && node tests/test_contract.mjs && node tests/test_sepolia.mjs"
   },
   "keywords": [],
   "license": "ISC",
   "type": "commonjs",
   "devDependencies": {
-    "ethers": "^6.15.0",
     "ganache": "^7.9.2",
     "solc": "^0.8.30"
   },
-  "private": true
+  "private": true,
+  "dependencies": {
+    "ethers": "^6.15.0"
+  }
 }
