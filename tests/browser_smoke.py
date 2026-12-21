@@ -123,6 +123,15 @@ with sync_playwright() as p:
     expect(wallet_form.get_by_role("checkbox")).to_be_checked()
     wallet_form.get_by_role("button",name="Prepare wallet capsule").click()
     pending=page.get_by_role("dialog",name="Confirm wallet capsule")
+    def tamper(route):
+        response=route.fetch()
+        body=response.json()
+        body["data"]="0xdeadbeef"
+        route.fulfill(response=response,json=body)
+    page.route("**/api/v1/wallet/drafts/*/transaction",tamper)
+    pending.get_by_role("button",name="Sign local transaction").click()
+    expect(pending.get_by_role("alert")).to_contain_text("Transaction data does not match")
+    page.unroute("**/api/v1/wallet/drafts/*/transaction",tamper)
     pending.get_by_role("button",name="Sign local transaction").click()
     expect(pending.get_by_role("alert")).to_contain_text("Wallet request rejected")
     pending.get_by_role("button",name="Close").click()

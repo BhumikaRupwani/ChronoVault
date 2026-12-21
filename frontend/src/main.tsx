@@ -148,6 +148,13 @@ function WalletSeal({draft:d,close,onSuccess}:{draft:Draft;close:()=>void;onSucc
   const {eth,address}=await localWallet(d.registrar,d.chain_id);
   const tx=await api<WalletTx>('/wallet/drafts/'+d.id+'/transaction');
   if(tx.chain_id!==d.chain_id||tx.to.toLowerCase()!==d.contract.toLowerCase())throw Error('Unexpected contract or network.');
+  // Independently reconstruct the three ABI words before asking the wallet to sign.
+  // This denies unexpected methods, arguments, or trailing calldata from the API.
+  if(!/^[0-9a-fA-F]{64}$/.test(d.id)||!/^[0-9a-fA-F]{64}$/.test(d.commitment)||!Number.isSafeInteger(d.unlock_at)||d.unlock_at<=0||!/^0x[0-9a-fA-F]{40}$/.test(tx.to))throw Error('Invalid capsule or registry data.');
+  const selector=d.chain_id===11155111?'0x7e65090a':'0xa71aec67';
+  const expectedData=selector+d.id.toLowerCase()+d.commitment.toLowerCase()+d.unlock_at.toString(16).padStart(64,'0');
+  if(tx.data.toLowerCase()!==expectedData)throw Error('Transaction data does not match this capsule. No transaction was requested.');
+
   if(Number(await eth.request({method:'eth_chainId'}))!==d.chain_id)throw Error('Switch your wallet back to the configured test network.');
   const hash=await eth.request({method:'eth_sendTransaction',params:[{from:address,to:tx.to,data:tx.data,value:'0x0'}]}) as string;
   if(!/^0x[0-9a-fA-F]{64}$/.test(hash))throw Error('Wallet returned an invalid transaction hash.');

@@ -15,6 +15,6 @@
   },
   "private": true,
   "dependencies": {
-    "ethers": "^6.15.0"
+    "ethers": "6.18.0"
   }
 }
