@@ -4,7 +4,7 @@
 
 ChronoVault is an independently implemented blockchain-based digital time capsule portfolio project. It combines an encrypted, account-private text vault with an immutable Solidity registry.
 
-## V0.7 working scope
+## V0.8 working scope
 - Register, sign in and sign out; privately list, create, verify and open capsules with encrypted text and attachments.
 - Responsive React TypeScript dashboard with countdowns, filters and authenticated capsule details.
 - FastAPI backend, SQLite for development and PostgreSQL-compatible schema.
@@ -112,6 +112,7 @@ The integration test uses a disposable SQLite database, a separate localhost cha
 - V0.5: Public-demo limits, security headers, PostgreSQL health check, Render Blueprint and container smoke-test CI.
 - V0.6: Hosted encrypted attachments, file-only capsules, quick release date choices, downloadable calendar reminders and byte limits; local attachment and blockchain functionality retained.
 - V0.7: One-time recovery codes, password changes and session revocation, file filters and sorting.
+- V0.8: Explicit local calendar date, hours, minutes, seconds and AM/PM; server-resolved countdowns from 10 seconds in hosted/unanchored mode and at least 60 seconds in local-chain mode.
 - Later: verified email and delivery, accessibility review, rate limiting beyond a single instance, independent security review.
 - V1.0: Portfolio demo and release verification. Independent security review before handling sensitive data.
 

@@ -1,9 +1,10 @@
-"""ChronoVault V0.7: trusted off-chain encrypted vault + optional local chain."""
+"""ChronoVault V0.8: trusted off-chain encrypted vault + optional local chain."""
 import base64
 import binascii
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -20,7 +21,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 ROOT = Path(__file__).resolve().parents[1]
 DATABASE = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'chronovault.db'}")
@@ -99,7 +100,7 @@ async def lifespan(app):
     init_db()
     yield
 
-app = FastAPI(title="ChronoVault", version="0.7.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
+app = FastAPI(title="ChronoVault", version="0.8.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
 
 # Bound the request before JSON decoding, including chunked requests.
 MAX_BODY = 8 * 1024 * 1024
@@ -265,7 +266,8 @@ class AttachmentInput(BaseModel):
 class CapsuleInput(BaseModel):
     title: str = Field(min_length=1,max_length=120)
     message: str = Field(default="",max_length=10000)
-    unlock_at: datetime
+    unlock_at: datetime | None = None
+    delay_seconds: int | None = Field(default=None,ge=10,le=31536000,strict=True)
     recipient_email: str | None = Field(default=None,max_length=254)
     attachments: list[AttachmentInput] = Field(default_factory=list,max_length=3)
     @field_validator("recipient_email")
@@ -278,9 +280,14 @@ class CapsuleInput(BaseModel):
     @field_validator("unlock_at")
     @classmethod
     def validate_date(cls,v):
+        if v is None: return None
         if v.tzinfo is None: raise ValueError("Include the time zone")
-        if v.timestamp() < time.time()+2: raise ValueError("Choose a future unlock time")
         return v.astimezone(timezone.utc)
+    @model_validator(mode="after")
+    def schedule_choice(self):
+        if (self.unlock_at is None)==(self.delay_seconds is None):
+            raise ValueError("Specify either an unlock date or a countdown, not both")
+        return self
 
 @app.get("/api/v1/health")
 def health():
@@ -288,7 +295,7 @@ def health():
         with db() as conn: query(conn,"SELECT 1").fetchone()
     except Exception:
         raise HTTPException(503,"Vault storage unavailable")
-    return {"status":"ok","version":"0.7.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
+    return {"status":"ok","version":"0.8.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
 
 @app.post("/api/v1/register",status_code=201)
 def register(data:Register):
@@ -395,7 +402,16 @@ def pack_capsule(data,cid,user):
         total+=len(raw)
         if total>(DEMO_FILES_TOTAL if PRODUCTION else MAX_FILES_TOTAL): raise HTTPException(413,"Total attachment size must be no larger than 1 MiB in the hosted preview" if PRODUCTION else "Total attachment size must be no larger than 5 MiB")
         attachments.append({"name":name,"media_type":file.media_type,"size":len(raw),"data":base64.b64encode(raw).decode("ascii")})
-    unlock=int(data.unlock_at.timestamp())
+    current=time.time()
+    if data.delay_seconds is not None:
+        if CHAIN and data.delay_seconds<60:
+            raise HTTPException(422,"Local blockchain capsules require a countdown of at least one minute")
+        unlock=math.ceil(current)+data.delay_seconds
+    else:
+        unlock=int(data.unlock_at.timestamp())
+        if unlock<current+2:
+            raise HTTPException(422,"That date and time is too close or already past. Choose a future time, or use a countdown.")
+
     envelope={"version":2,"id":cid,"owner_id":user["id"],"recipient_id":recipient,"title":title,"unlock_at":unlock,"message":data.message,"attachments":attachments}
     cipher=FERNET.encrypt(json.dumps(envelope,ensure_ascii=False,separators=(",",":")).encode()).decode()
     return {"title":title,"recipient_id":recipient,"attachment_count":len(attachments),"unlock_at":unlock,"cipher":cipher,"commitment":digest(cipher)}
@@ -564,9 +580,9 @@ def drafts(user=Depends(current_user)):
 def prepare_wallet_capsule(data:CapsuleInput,user=Depends(current_user)):
     if not user["wallet_address"]: raise HTTPException(403,"Link a wallet first")
     if not CHAIN: raise HTTPException(503,"Local blockchain is not configured")
-    if data.unlock_at.timestamp()<time.time()+60: raise HTTPException(422,"Choose an unlock time at least one minute ahead")
     cid=secrets.token_hex(32)
     packed=pack_capsule(data,cid,user)
+    if packed["unlock_at"]<time.time()+59: raise HTTPException(422,"Choose an unlock time at least one minute ahead for wallet confirmation")
     payload={"id":cid,"commitment":packed["commitment"],"unlock_at":packed["unlock_at"]}
     tx=chain_call("prepare",payload)
     with db() as conn:

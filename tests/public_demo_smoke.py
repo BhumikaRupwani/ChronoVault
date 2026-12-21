@@ -38,7 +38,7 @@ assert call("/openapi.json")[0]==404
 status,_,raw=call("/api/v1/register",{"name":"Fictional smoke test","email":f"test-{uuid4().hex}@example.test","password":"FictionalOnly123!"})
 assert status==201,raw
 token=json.loads(raw)["token"]
-status,_,raw=call("/api/v1/capsules",{"title":"Demo smoke","message":"","attachments":[{"name":"sample.pdf","media_type":"application/pdf","data":base64.b64encode(b"%PDF-1.4\nSynthetic test fixture").decode()}],"unlock_at":datetime.fromtimestamp(time.time()+12,timezone.utc).isoformat()},token)
+status,_,raw=call("/api/v1/capsules",{"title":"Demo smoke","message":"","attachments":[{"name":"sample.pdf","media_type":"application/pdf","data":base64.b64encode(b"%PDF-1.4\nSynthetic test fixture").decode()}],"delay_seconds":12},token)
 assert status==201,raw
 capsule=json.loads(raw)
 assert not capsule["anchored"] and capsule["tx_hash"] is None and capsule["attachment_count"]==1

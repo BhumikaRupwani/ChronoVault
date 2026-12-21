@@ -155,6 +155,31 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/v1/login",json={"email":email,"password":"DifferentPassword123!"}).status_code,200)
         self.assertEqual(self.client.get("/api/v1/me",headers=self.other).status_code,200)
 
+    def test_countdown_schedule(self):
+        # Relative timing is resolved on the service, not from a stale client timestamp.
+        body={"title":"Fictional countdown","message":"Fictional test","delay_seconds":10}
+        for invalid in ({"delay_seconds":9},{"delay_seconds":0},{"delay_seconds":"10"},{"unlock_at":datetime.now(timezone.utc).isoformat(),"delay_seconds":10},{"delay_seconds":None}):
+            result=self.client.post("/api/v1/capsules",headers=self.user,json=body|invalid)
+            self.assertEqual(result.status_code,422,result.text)
+        if CHAIN:
+            self.assertEqual(self.client.post("/api/v1/capsules",headers=self.user,json=body).status_code,422)
+            body["delay_seconds"]=60
+        before=time.time()
+        r=self.client.post("/api/v1/capsules",headers=self.user,json=body)
+        self.assertEqual(r.status_code,201,r.text)
+        cap=r.json()
+        self.assertGreaterEqual(cap["unlock_at"],before+body["delay_seconds"])
+        self.assertLessEqual(cap["unlock_at"],time.time()+body["delay_seconds"]+1)
+        path="/api/v1/capsules/"+cap["id"]+"/open"
+        self.assertEqual(self.client.get(path,headers=self.user).status_code,423)
+        if CHAIN:
+            rpc("evm_increaseTime",[90])
+            rpc("evm_mine",[])
+        with patch("backend.main.time.time",return_value=cap["unlock_at"]+1):
+            opened=self.client.get(path,headers=self.user)
+            self.assertEqual(opened.status_code,200,opened.text)
+            self.assertEqual(opened.json()["message"],body["message"])
+
     def test_full_lifecycle(self):
         p={"title":"Fixture capsule","message":"Private fictional message","unlock_at":datetime.fromtimestamp(time.time()+15,timezone.utc).isoformat()}
         r=self.client.post("/api/v1/capsules",headers=self.user,json=p)
