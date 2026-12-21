@@ -44,6 +44,21 @@ with sync_playwright() as p:
     auth.get_by_label("Password").fill("TestOnlyPassword123!")
     auth.get_by_role("button",name="Create account",exact=True).click()
     expect(page.get_by_role("heading",name="Welcome, Fictional")).to_be_visible()
+    page.get_by_role("button",name="Account settings",exact=True).click()
+    settings=page.locator(".account-settings")
+    forms=settings.locator("form")
+    expect(forms).to_have_count(2)
+    for width in (1440,390):
+        page.set_viewport_size({"width":width,"height":1000})
+        fields=forms.nth(1).locator("input")
+        boxes=[fields.nth(i).bounding_box() for i in range(3)]
+        assert all(b and b["width"]>=180 for b in boxes),boxes
+        assert all(boxes[i]["y"]+boxes[i]["height"]<boxes[i+1]["y"] for i in range(2)),boxes
+        assert all(abs(b["x"]-boxes[0]["x"])<2 for b in boxes),boxes
+    forms.nth(0).get_by_label("Current password").fill("SyntheticOnly123!")
+    expect(forms.nth(1).get_by_label("Current password")).to_have_value("")
+    page.set_viewport_size({"width":1440,"height":1000})
+    page.get_by_role("button",name="Overview",exact=True).click()
     page.get_by_role("button",name="New capsule",exact=True).click()
     form=page.get_by_role("dialog")
     form.get_by_label("Capsule title").fill("A letter to the future")

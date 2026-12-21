@@ -14,3 +14,11 @@
 .schedule-picker{display:flex;flex-direction:column;gap:13px;border:1px solid #46576e;border-radius:12px;padding:14px;margin:0;min-width:0}.schedule-picker legend{font-weight:700;padding:0 6px}.schedule-mode{display:flex;gap:8px}.schedule-mode .btn{flex:1}.schedule-picker .chosen{border-color:#e3c682;background:#d5b06c22;color:#f5d992}.clock-fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.clock-fields label{min-width:0}.clock-fields select{width:100%;color:#e4e8ee;background:#141d2d;border:1px solid #425168;border-radius:8px;padding:11px 6px;font-size:14px}.schedule-picker small{line-height:1.5}
 
 .registry-setup{display:block;margin-top:24px}.registry-setup label{display:block;margin:12px 0}.registry-setup input{width:100%}.hash a{color:var(--gold,#e8c880)}
+/* In-page forms share the dialog fields' accessible visual treatment. */
+.account-card form{display:grid;gap:15px;margin-top:18px;width:100%}
+.account-card form label,.registry-setup label{display:grid;gap:7px;color:var(--ivory);font-size:13px;font-weight:600;min-width:0}
+.account-card input,.registry-setup input{width:100%;min-width:0;border:1px solid #4a5a70;border-radius:8px;background:#152238;color:var(--ivory);padding:11px 13px;min-height:44px}
+.account-card form .btn{justify-self:start;margin-top:0}
+.registry-setup label{margin:18px 0 10px;max-width:680px}
+.registry-setup .hash{overflow-wrap:anywhere}
+@media(max-width:600px){.account-card form .btn{width:100%}.registry-setup .btn{width:100%}}
