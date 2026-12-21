@@ -4,7 +4,7 @@
 
 ChronoVault is an independently implemented blockchain-based digital time capsule portfolio project. It combines an encrypted, account-private text vault with an immutable Solidity registry.
 
-## V0.6 working scope
+## V0.7 working scope
 - Register, sign in and sign out; privately list, create, verify and open capsules with encrypted text and attachments.
 - Responsive React TypeScript dashboard with countdowns, filters and authenticated capsule details.
 - FastAPI backend, SQLite for development and PostgreSQL-compatible schema.
@@ -79,10 +79,16 @@ The root `render.yaml` specifies a free Docker web service and a separate free P
 
 1. Sign in to your own Render account, select an appropriate workspace and use **New → Blueprint** with the ChronoVault repository and `main` branch.
 2. Review both compute plans: they must be **Free**. If the workspace already has a free database (for example RentEase), stop, and use a separate eligible workspace if available; do not upgrade, delete or reuse another project's database. Check billing limits before applying.
-3. Apply the Blueprint, wait for the health check, and open the actual service URL displayed by Render. Do not enter real names, email addresses, private files, or sensitive messages. Accounts are not verified by email and have no recovery mechanism.
+3. Apply the Blueprint, wait for the health check, and open the actual service URL displayed by Render. Do not enter real names, email addresses, private files, or sensitive messages. Accounts are not verified by email. Save a one-time recovery code from Account settings before losing account access.
 4. Verify with fictional addresses (e.g. `demo@example.test`) and a future unlock date. Test sealing, early access denial and opening after release. The public demo is not connected to a blockchain. For actual local blockchain receipts and larger attachments (5 MiB combined), follow Quick start instead.
 
 Free Render services may sleep after inactivity; free PostgreSQL expires 30 days after creation and is not intended for durable storage. See [Render free service limits](https://render.com/docs/free). Do not rely on this demo for actual long-term memories. The hosted version uses a separate Neon PostgreSQL database and is available at [ChronoVault](https://chronovault-bhumika.onrender.com). V0.5 passed live registration, login, creation, time-lock, integrity, and notification checks. Hosted storage remains quota-limited; avoid sensitive or irreplaceable files.
+
+## Account recovery
+
+Signed-in users can open Account settings, re-enter their password, and generate a 256-bit random recovery code. Store it privately: ChronoVault only stores its SHA-256 digest. Generating another invalidates the old code. The login screen accepts the saved code, account email and a new password; a successful reset consumes the code and revokes every active session. Password changes likewise revoke sessions and recovery codes. Capsule encryption and account IDs are unchanged. No email provider is used, and a forgotten password cannot be reset without a previously saved code.
+
+The vault now supports a file-only filter and sorting by creation date, release date or title.
 
 ## Tests
 
@@ -105,7 +111,8 @@ The integration test uses a disposable SQLite database, a separate localhost cha
 - V0.4: Private in-app notifications, read status, stored blockchain receipt history, and a public-demo container definition.
 - V0.5: Public-demo limits, security headers, PostgreSQL health check, Render Blueprint and container smoke-test CI.
 - V0.6: Hosted encrypted attachments, file-only capsules, quick release date choices, downloadable calendar reminders and byte limits; local attachment and blockchain functionality retained.
-- Later: accessibility review, actual deployment validation, rate limiting beyond a single instance, independent security review.
+- V0.7: One-time recovery codes, password changes and session revocation, file filters and sorting.
+- Later: verified email and delivery, accessibility review, rate limiting beyond a single instance, independent security review.
 - V1.0: Portfolio demo and release verification. Independent security review before handling sensitive data.
 
 No original group-project code or assets are used.

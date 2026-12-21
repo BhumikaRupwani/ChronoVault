@@ -1,6 +1,6 @@
 {
   "name": "chronovault",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Encrypted digital time capsule, local Solidity registry",
   "scripts": {
     "compile": "node scripts/compile.mjs",

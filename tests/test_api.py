@@ -114,6 +114,47 @@ class VaultTests(unittest.TestCase):
             self.assertTrue(all(main.rate_allowed("/api/v1/login","test-client") for _ in range(8)))
             self.assertFalse(main.rate_allowed("/api/v1/login","test-client"))
             self.assertTrue(main.rate_allowed("/api/v1/login","other-client"))
+    def test_account_recovery_and_session_revocation(self):
+        email=self.client.get("/api/v1/me",headers=self.user).json()["email"]
+        password="TestOnly123!x"
+        second=self.client.post("/api/v1/login",json={"email":email,"password":password}).json()
+        second_headers={"Authorization":"Bearer "+second["token"]}
+        self.assertEqual(self.client.get("/api/v1/account/recovery",headers=self.user).json()["configured"],False)
+        self.assertEqual(self.client.post("/api/v1/account/recovery-code",headers=self.user,json={"current_password":"InvalidPassword123!"}).status_code,401)
+        r=self.client.post("/api/v1/account/recovery-code",headers=self.user,json={"current_password":password})
+        self.assertEqual(r.status_code,200,r.text)
+        first=r.json()["recovery_code"]
+        self.assertTrue(self.client.get("/api/v1/account/recovery",headers=self.user).json()["configured"])
+        self.assertNotIn(first,self.client.get("/api/v1/account/recovery",headers=self.user).text)
+        r=self.client.post("/api/v1/account/recovery-code",headers=self.user,json={"current_password":password})
+        replacement=r.json()["recovery_code"]
+        self.assertNotEqual(first,replacement)
+        with db() as conn:
+            uid=self.client.get("/api/v1/me",headers=self.user).json()["id"]
+            stored=query(conn,"SELECT code_digest FROM recovery_codes WHERE user_id=?",(uid,)).fetchone()["code_digest"]
+            self.assertNotEqual(stored,replacement)
+            self.assertEqual(len(stored),64)
+        change={"email":email,"recovery_code":first,"password":"NewFictionalPassword123!"}
+        self.assertEqual(self.client.post("/api/v1/recover",json=change).status_code,401)
+        wrong_email=self.client.get("/api/v1/me",headers=self.other).json()["email"]
+        self.assertEqual(self.client.post("/api/v1/recover",json=change|{"email":wrong_email,"recovery_code":replacement}).status_code,401)
+        self.assertEqual(self.client.post("/api/v1/recover",json=change|{"recovery_code":replacement}).status_code,204)
+        self.assertEqual(self.client.post("/api/v1/recover",json=change|{"recovery_code":replacement}).status_code,401)
+        for headers in (self.user,second_headers):
+            self.assertEqual(self.client.get("/api/v1/me",headers=headers).status_code,401)
+        self.assertEqual(self.client.post("/api/v1/login",json={"email":email,"password":password}).status_code,401)
+        response=self.client.post("/api/v1/login",json={"email":email,"password":change["password"]})
+        self.assertEqual(response.status_code,200,response.text)
+        h={"Authorization":"Bearer "+response.json()["token"]}
+        self.assertFalse(self.client.get("/api/v1/account/recovery",headers=h).json()["configured"])
+        code=self.client.post("/api/v1/account/recovery-code",headers=h,json={"current_password":change["password"]}).json()["recovery_code"]
+        self.assertEqual(self.client.post("/api/v1/account/password",headers=h,json={"current_password":"InvalidPassword123!","new_password":"DifferentPassword123!"}).status_code,401)
+        self.assertEqual(self.client.post("/api/v1/account/password",headers=h,json={"current_password":change["password"],"new_password":"DifferentPassword123!"}).status_code,204)
+        self.assertEqual(self.client.get("/api/v1/me",headers=h).status_code,401)
+        self.assertEqual(self.client.post("/api/v1/recover",json=change|{"recovery_code":code}).status_code,401)
+        self.assertEqual(self.client.post("/api/v1/login",json={"email":email,"password":"DifferentPassword123!"}).status_code,200)
+        self.assertEqual(self.client.get("/api/v1/me",headers=self.other).status_code,200)
+
     def test_full_lifecycle(self):
         p={"title":"Fixture capsule","message":"Private fictional message","unlock_at":datetime.fromtimestamp(time.time()+15,timezone.utc).isoformat()}
         r=self.client.post("/api/v1/capsules",headers=self.user,json=p)

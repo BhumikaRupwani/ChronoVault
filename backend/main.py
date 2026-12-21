@@ -1,4 +1,4 @@
-"""ChronoVault V0.6: trusted off-chain encrypted vault + optional local chain."""
+"""ChronoVault V0.7: trusted off-chain encrypted vault + optional local chain."""
 import base64
 import binascii
 import hashlib
@@ -91,6 +91,7 @@ def init_db():
         query(conn,"CREATE INDEX IF NOT EXISTS idx_capsules_recipient ON capsules(recipient_id)")
         query(conn,"CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), capsule_id TEXT NOT NULL REFERENCES capsules(id), kind TEXT NOT NULL, created_at BIGINT NOT NULL, read_at BIGINT)")
         query(conn,"CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id,created_at)")
+        query(conn,"CREATE TABLE IF NOT EXISTS recovery_codes (user_id TEXT PRIMARY KEY REFERENCES users(id), code_digest TEXT NOT NULL, created_at BIGINT NOT NULL)")
 
 
 @asynccontextmanager
@@ -98,7 +99,7 @@ async def lifespan(app):
     init_db()
     yield
 
-app = FastAPI(title="ChronoVault", version="0.6.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
+app = FastAPI(title="ChronoVault", version="0.7.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
 
 # Bound the request before JSON decoding, including chunked requests.
 MAX_BODY = 8 * 1024 * 1024
@@ -119,7 +120,7 @@ def rate_allowed(path, client):
     # Fixed, bounded minute windows. No untrusted forwarding-header parsing.
     global RATE_WINDOW
     window=int(time.monotonic()//60)
-    auth=path in ("/api/v1/register","/api/v1/login")
+    auth=path in ("/api/v1/register","/api/v1/login","/api/v1/recover","/api/v1/account/recovery-code","/api/v1/account/password")
     rules=[("all",300),("ip:"+client,120)]
     if auth: rules += [("auth",30),("auth:"+client,8)]
     with RATE_LOCK:
@@ -228,6 +229,31 @@ class Credentials(BaseModel):
         if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",v): raise ValueError("Enter a valid email")
         return v
 
+class Recovery(Credentials):
+    recovery_code: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+class PasswordProof(BaseModel):
+    current_password: str = Field(min_length=10,max_length=128)
+
+class PasswordChange(PasswordProof):
+    new_password: str = Field(min_length=10,max_length=128)
+
+def locked_account(conn, column, value):
+    # Serialize login, password changes, and code use. Never interpolate untrusted columns.
+    assert column in ("id","email")
+    if not PG: query(conn,"BEGIN IMMEDIATE")
+    return query(conn,f"SELECT * FROM users WHERE {column}=?"+(" FOR UPDATE" if PG else ""),(value,)).fetchone()
+
+def check_password(row, password):
+    stored=row["password_hash"] if row else "0"*32+":"+"0"*64
+    valid=hmac.compare_digest(hash_password(password,stored.split(":")[0]),stored)
+    return bool(row) and valid
+
+def replace_password(conn, user_id, password):
+    query(conn,"UPDATE users SET password_hash=? WHERE id=?",(hash_password(password),user_id))
+    query(conn,"DELETE FROM recovery_codes WHERE user_id=?",(user_id,))
+    query(conn,"DELETE FROM sessions WHERE user_id=?",(user_id,))
+
 class Register(Credentials):
     name: str = Field(min_length=2,max_length=80)
 
@@ -262,7 +288,7 @@ def health():
         with db() as conn: query(conn,"SELECT 1").fetchone()
     except Exception:
         raise HTTPException(503,"Vault storage unavailable")
-    return {"status":"ok","version":"0.6.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
+    return {"status":"ok","version":"0.7.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
 
 @app.post("/api/v1/register",status_code=201)
 def register(data:Register):
@@ -279,12 +305,44 @@ def register(data:Register):
 def login(data:Credentials):
     demo_email(data.email)
     with db() as conn:
-        user=query(conn,"SELECT * FROM users WHERE email=?",(data.email,)).fetchone()
-        # Perform a hash even for missing accounts.
-        stored=user["password_hash"] if user else "0"*32+":"+"0"*64
-        if not hmac.compare_digest(hash_password(data.password, stored.split(":")[0]),stored) or not user:
+        user=locked_account(conn,"email",data.email)
+        if not check_password(user,data.password):
             raise HTTPException(401,"Incorrect email or password")
         return new_session(conn,user)
+
+@app.get("/api/v1/account/recovery")
+def recovery_status(user=Depends(current_user)):
+    with db() as conn:
+        row=query(conn,"SELECT created_at FROM recovery_codes WHERE user_id=?",(user["id"],)).fetchone()
+        return {"configured":bool(row),"created_at":row["created_at"] if row else None}
+
+@app.post("/api/v1/account/recovery-code")
+def generate_recovery_code(data:PasswordProof,user=Depends(current_user)):
+    with db() as conn:
+        row=locked_account(conn,"id",user["id"])
+        if not check_password(row,data.current_password): raise HTTPException(401,"Incorrect current password")
+        code=secrets.token_urlsafe(32)
+        query(conn,"INSERT INTO recovery_codes(user_id,code_digest,created_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET code_digest=excluded.code_digest,created_at=excluded.created_at",(user["id"],digest(code),int(time.time())))
+        return {"recovery_code":code}
+
+@app.post("/api/v1/account/password",status_code=204)
+def change_password(data:PasswordChange,user=Depends(current_user)):
+    with db() as conn:
+        row=locked_account(conn,"id",user["id"])
+        if not check_password(row,data.current_password): raise HTTPException(401,"Incorrect current password")
+        if data.current_password==data.new_password: raise HTTPException(422,"Choose a different password")
+        replace_password(conn,user["id"],data.new_password)
+
+@app.post("/api/v1/recover",status_code=204)
+def recover_account(data:Recovery):
+    demo_email(data.email)
+    with db() as conn:
+        row=locked_account(conn,"email",data.email)
+        record=query(conn,"SELECT code_digest FROM recovery_codes WHERE user_id=?",(row["id"],)).fetchone() if row else None
+        stored=record["code_digest"] if record else "0"*64
+        if not hmac.compare_digest(stored,digest(data.recovery_code)) or not record:
+            raise HTTPException(401,"Invalid email or recovery code")
+        replace_password(conn,row["id"],data.password)
 
 @app.get("/api/v1/me")
 def me(user=Depends(current_user)): return user
