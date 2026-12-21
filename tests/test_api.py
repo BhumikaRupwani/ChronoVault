@@ -65,6 +65,33 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(self.client.get(endpoint).status_code,401)
         self.assertEqual(self.client.get("/api/v1/history").status_code,401)
 
+    @unittest.skipIf(CHAIN,"Public demo is intentionally unanchored")
+    def test_public_demo_limits(self):
+        from backend import main
+        with patch.object(main,"PRODUCTION",True),patch.object(main,"DEMO_PER_USER",1),patch.object(main,"rate_allowed",return_value=True):
+            bad=self.client.post("/api/v1/register",json={"name":"Fictional","email":"example@example.com","password":"TestOnlyPassword123!"})
+            self.assertEqual(bad.status_code,422)
+            r=self.client.post("/api/v1/register",json={"name":"Fictional","email":f"demo-{time.time_ns()}@example.test","password":"TestOnlyPassword123!"})
+            self.assertEqual(r.status_code,201,r.text)
+            self.assertIn("Content-Security-Policy",r.headers)
+            h={"Authorization":"Bearer "+r.json()["token"]}
+            body={"title":"Demo","message":"Fictional test text","unlock_at":datetime.fromtimestamp(time.time()+120,timezone.utc).isoformat()}
+            file={"name":"test.pdf","media_type":"application/pdf","data":base64.b64encode(b"%PDF-1.4 fixture").decode()}
+            self.assertEqual(self.client.post("/api/v1/capsules",json=body|{"attachments":[file]},headers=h).status_code,422)
+            self.assertEqual(self.client.post("/api/v1/capsules",json=body,headers=h).status_code,201)
+            self.assertEqual(self.client.post("/api/v1/capsules",json=body,headers=h).status_code,429)
+            self.assertEqual(self.client.post("/api/v1/login",content=b"x"*70000,headers={"Content-Type":"application/json"}).status_code,413)
+            self.assertEqual(self.client.post("/api/v1/wallet/challenge",json={"address":"0x"+"a"*40},headers=h).status_code,503)
+            with patch.object(main,"DEMO_USERS",0):
+                self.assertEqual(self.client.post("/api/v1/register",json={"name":"Fictional","email":"quota@example.test","password":"TestOnlyPassword123!"}).status_code,429)
+        with patch.object(main,"PRODUCTION",True),patch.object(main,"rate_allowed",return_value=False):
+            blocked=self.client.get("/api/v1/capsules",headers=self.user)
+            self.assertEqual(blocked.status_code,429)
+            self.assertEqual(blocked.headers["Retry-After"],"60")
+        with patch.object(main,"RATE_WINDOW",-1),patch.object(main,"RATE_COUNTS",{}):
+            self.assertTrue(all(main.rate_allowed("/api/v1/login","test-client") for _ in range(8)))
+            self.assertFalse(main.rate_allowed("/api/v1/login","test-client"))
+            self.assertTrue(main.rate_allowed("/api/v1/login","other-client"))
     def test_full_lifecycle(self):
         p={"title":"Fixture capsule","message":"Private fictional message","unlock_at":datetime.fromtimestamp(time.time()+15,timezone.utc).isoformat()}
         r=self.client.post("/api/v1/capsules",headers=self.user,json=p)

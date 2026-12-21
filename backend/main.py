@@ -1,4 +1,4 @@
-"""ChronoVault V0.4: trusted off-chain encrypted vault + optional local chain."""
+"""ChronoVault V0.5: trusted off-chain encrypted vault + optional local chain."""
 import base64
 import binascii
 import hashlib
@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import subprocess
 import time
+from threading import Lock
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -97,29 +98,71 @@ async def lifespan(app):
     init_db()
     yield
 
-app = FastAPI(title="ChronoVault", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="ChronoVault", version="0.5.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
 
 # Bound the request before JSON decoding, including chunked requests.
 MAX_BODY = 8 * 1024 * 1024
 MAX_FILE = 2 * 1024 * 1024
 MAX_FILES_TOTAL = 5 * 1024 * 1024
+DEMO_USERS = 100
+DEMO_CAPSULES = 300
+DEMO_PER_USER = 5
+DEMO_BODY = 64 * 1024
+RATE_LOCK = Lock()
+RATE_WINDOW = -1
+RATE_COUNTS = {}
+
+def rate_allowed(path, client):
+    # Fixed, bounded minute windows. No untrusted forwarding-header parsing.
+    global RATE_WINDOW
+    window=int(time.monotonic()//60)
+    auth=path in ("/api/v1/register","/api/v1/login")
+    rules=[("all",300),("ip:"+client,120)]
+    if auth: rules += [("auth",30),("auth:"+client,8)]
+    with RATE_LOCK:
+        if window!=RATE_WINDOW:
+            RATE_COUNTS.clear()
+            RATE_WINDOW=window
+        if any(RATE_COUNTS.get(k,0)>=limit for k,limit in rules): return False
+        for k,_ in rules: RATE_COUNTS[k]=RATE_COUNTS.get(k,0)+1
+        return True
+
+def demo_quota(conn, user_id=None):
+    # Serialize quota checks and their inserts in one DB transaction.
+    if not PRODUCTION: return
+    if PG: query(conn,"SELECT pg_advisory_xact_lock(51834290)")
+    else: query(conn,"BEGIN IMMEDIATE")  # only used in isolated tests
+    if user_id is None:
+        if query(conn,"SELECT COUNT(*) AS n FROM users").fetchone()["n"]>=DEMO_USERS:
+            raise HTTPException(429,"Demo account limit reached")
+    else:
+        if query(conn,"SELECT COUNT(*) AS n FROM capsules WHERE owner_id=?",(user_id,)).fetchone()["n"]>=DEMO_PER_USER:
+            raise HTTPException(429,"Demo accounts can seal up to five capsules")
+        if query(conn,"SELECT COUNT(*) AS n FROM capsules").fetchone()["n"]>=DEMO_CAPSULES:
+            raise HTTPException(429,"Demo capsule limit reached")
+
+def demo_email(email):
+    if PRODUCTION and not email.rsplit("@",1)[-1].endswith((".test",".invalid")):
+        raise HTTPException(422,"Use a fictional email ending in .test or .invalid in the public demo")
+
 class CapsuleBodyLimit:
     def __init__(self, app): self.app=app
     async def __call__(self, scope, receive, send):
-        if scope["type"]!="http" or scope["method"]!="POST" or scope["path"] not in ("/api/v1/capsules","/api/v1/wallet/drafts"):
+        if scope["type"]!="http" or scope["method"]!="POST" or not scope["path"].startswith("/api/"):
             return await self.app(scope,receive,send)
+        limit=MAX_BODY if not PRODUCTION and scope["path"] in ("/api/v1/capsules","/api/v1/wallet/drafts") else DEMO_BODY
         raw_length=dict(scope.get("headers",[])).get(b"content-length",b"0")
         try: length=int(raw_length)
-        except ValueError: length=MAX_BODY+1
+        except ValueError: length=limit+1
         async def reject():
-            await JSONResponse(status_code=413,content={"detail":"Capsule request exceeds the 8 MiB limit"},headers={"Cache-Control":"no-store"})(scope,receive,send)
-        if length<0 or length>MAX_BODY: return await reject()
+            await JSONResponse(status_code=413,content={"detail":"Request body exceeds the allowed size limit"},headers={"Cache-Control":"no-store"})(scope,receive,send)
+        if length<0 or length>limit: return await reject()
         chunks=[];size=0
         while True:
             message=await receive()
             if message["type"]=="http.disconnect": return
             chunk=message.get("body",b"");size+=len(chunk)
-            if size>MAX_BODY: return await reject()
+            if size>limit: return await reject()
             chunks.append(chunk)
             if not message.get("more_body"): break
         body=b"".join(chunks);sent=False
@@ -135,10 +178,18 @@ app.add_middleware(CapsuleBodyLimit)
 
 @app.middleware("http")
 async def headers(request: Request, call_next):
-    response = await call_next(request)
+    if PRODUCTION and request.url.path.startswith("/api/") and request.url.path!="/api/v1/health" and not rate_allowed(request.url.path,request.client.host if request.client else "unknown"):
+        response = JSONResponse(status_code=429,content={"detail":"Demo request limit reached. Try again in a minute."},headers={"Retry-After":"60"})
+    else:
+        response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow" if PRODUCTION else "noindex"
+    if PRODUCTION:
+        response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -150,6 +201,7 @@ def hash_password(password, salt=None):
 
 def digest(value): return hashlib.sha256(value.encode()).hexdigest()
 def new_session(conn, user):
+    query(conn,"DELETE FROM sessions WHERE expires<=?",(int(time.time()),))
     token = secrets.token_urlsafe(32)
     query(conn,"INSERT INTO sessions(digest,user_id,expires) VALUES(?,?,?)",(digest(token),user["id"],int(time.time())+86400))
     wallet=query(conn,"SELECT address FROM wallet_links WHERE user_id=?",(user["id"],)).fetchone()
@@ -203,19 +255,26 @@ class CapsuleInput(BaseModel):
 
 @app.get("/api/v1/health")
 def health():
-    return {"status":"ok","version":"0.4.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
+    try:
+        with db() as conn: query(conn,"SELECT 1").fetchone()
+    except Exception:
+        raise HTTPException(503,"Vault storage unavailable")
+    return {"status":"ok","version":"0.5.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
 
 @app.post("/api/v1/register",status_code=201)
 def register(data:Register):
+    demo_email(data.email)
     user={"id":secrets.token_hex(16),"email":data.email,"name":data.name.strip()}
     if len(user["name"])<2: raise HTTPException(422,"Enter a name")
     with db() as conn:
+        demo_quota(conn)
         result=query(conn,"INSERT INTO users(id,email,name,password_hash) VALUES(?,?,?,?) ON CONFLICT(email) DO NOTHING",(user["id"],user["email"],user["name"],hash_password(data.password)))
         if result.rowcount!=1: raise HTTPException(409,"An account already exists for this email")
         return new_session(conn,user)
 
 @app.post("/api/v1/login")
 def login(data:Credentials):
+    demo_email(data.email)
     with db() as conn:
         user=query(conn,"SELECT * FROM users WHERE email=?",(data.email,)).fetchone()
         # Perform a hash even for missing accounts.
@@ -283,7 +342,7 @@ def pack_capsule(data,cid,user):
 @app.get("/api/v1/capsules")
 def capsules(user=Depends(current_user)):
     with db() as conn:
-        return [metadata(r,user["id"]) for r in query(conn,"SELECT * FROM capsules WHERE owner_id=? OR recipient_id=? ORDER BY created_at DESC",(user["id"],user["id"])).fetchall()]
+        return [metadata(r,user["id"]) for r in query(conn,"SELECT id,owner_id,recipient_id,title,commitment,unlock_at,created_at,tx_hash,chain_id,contract,registrar,attachment_count FROM capsules WHERE owner_id=? OR recipient_id=? ORDER BY created_at DESC",(user["id"],user["id"])).fetchall()]
 
 @app.get("/api/v1/notifications")
 def notifications(user=Depends(current_user)):
@@ -314,15 +373,19 @@ def read_notification(nid:str,user=Depends(current_user)):
 @app.get("/api/v1/history")
 def transaction_history(user=Depends(current_user)):
     with db() as conn:
-        rows=query(conn,"SELECT * FROM capsules WHERE (owner_id=? OR recipient_id=?) AND tx_hash IS NOT NULL ORDER BY created_at DESC",(user["id"],user["id"])).fetchall()
+        rows=query(conn,"SELECT id,owner_id,recipient_id,title,commitment,unlock_at,created_at,tx_hash,chain_id,contract,registrar,attachment_count FROM capsules WHERE (owner_id=? OR recipient_id=?) AND tx_hash IS NOT NULL ORDER BY created_at DESC",(user["id"],user["id"])).fetchall()
         return [metadata(r,user["id"]) for r in rows]
 
 @app.post("/api/v1/capsules",status_code=201)
 def create(data:CapsuleInput,user=Depends(current_user)):
+    if PRODUCTION:
+        if data.attachments: raise HTTPException(422,"File attachments are available in local development only")
+        if data.recipient_email: demo_email(data.recipient_email)
     cid=secrets.token_hex(32)
     packed=pack_capsule(data,cid,user)
     anchor=chain_call("seal",{"id":cid,"commitment":packed["commitment"],"unlock_at":packed["unlock_at"]}) if CHAIN else {}
     with db() as conn:
+        demo_quota(conn,user["id"])
         query(conn,"INSERT INTO capsules(id,owner_id,title,cipher,commitment,unlock_at,created_at,tx_hash,chain_id,contract,recipient_id,payload_version,attachment_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",(cid,user["id"],packed["title"],packed["cipher"],packed["commitment"],packed["unlock_at"],int(time.time()),anchor.get("tx_hash"),anchor.get("chain_id"),anchor.get("contract"),packed["recipient_id"],2,packed["attachment_count"]))
         return metadata(owned(conn,cid,user),user["id"])
 

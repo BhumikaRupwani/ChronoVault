@@ -47,3 +47,13 @@ jobs:
       - run: python -m unittest discover -s tests -p test_api.py -q
         env:
           TEST_DATABASE_URL: postgresql://chrono:ci-only@localhost:5432/chrono
+      - name: Build and smoke-test public demo container
+        run: |
+          docker build -t chronovault-demo:ci .
+          export CHRONO_ENCRYPTION_SECRET="$(openssl rand -hex 32)"
+          docker run --rm -d --name chronovault-smoke --network host \
+            -e CHRONO_ENCRYPTION_SECRET \
+            -e DATABASE_URL=postgresql://chrono:ci-only@127.0.0.1:5432/chrono \
+            chronovault-demo:ci
+          trap 'docker stop chronovault-smoke >/dev/null 2>&1 || true' EXIT
+          python tests/public_demo_smoke.py
