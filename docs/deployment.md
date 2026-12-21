@@ -1,0 +1,35 @@
+# Hosted preview and deployment
+
+Notifications are generated when an authenticated user fetches their activity feed. They cover sealing, receiving a capsule, and reaching its scheduled release time. The UI refreshes the feed every 30 seconds while signed in. Read status is persisted per account; these are in-app reminders, not email or background push notifications. A release reminder does not attest that a blockchain check succeeded. Transaction history contains only stored anchored capsule receipts visible to their owner or registered recipient; use Verify integrity for a live local-chain check.
+
+The Dockerfile prepares a single FastAPI/React public-demo container. It requires private PostgreSQL via `DATABASE_URL` and a stable `CHRONO_ENCRYPTION_SECRET` of at least 32 randomly generated characters (or an existing valid Fernet `CHRONO_ENCRYPTION_KEY`). Never rotate or lose this key without migrating and backing up encrypted data. The public demonstration refuses local-chain configuration. Wallet linking is disabled unless Sepolia is configured. Its default mode is explicitly unanchored and must use fictional data only. No real wallet funds or sensitive content should be supplied. The public demo requires fictional email addresses ending in .test or .invalid, accepts up to three PDF/JPEG/PNG/WebP files with a 1 MiB combined limit (text optional), limits registration and API request rates, and caps accounts at 100, capsules at 300 overall and five per account. These are modest resource protections, not comprehensive abuse prevention; rate limits are per process and reset on restart. Production disables API documentation and external scripts. The local version retains all existing blockchain and attachment features.
+
+## Deploy the public preview on Render
+
+For the existing live deployment, keep the current Neon connection string, encryption secret, region and free web service configuration unchanged. Do not create another service to verify the existing deployment. Use a manual Docker web service with private environment variables: `DATABASE_URL` (Neon PostgreSQL connection string), `CHRONO_ENCRYPTION_SECRET` (stable random value of at least 32 characters), and `ENVIRONMENT=production`. Do not apply the Blueprint below if using Neon; it would attempt to create an additional Render database.
+
+The root `render.yaml` specifies a free Docker web service and a separate free PostgreSQL database with external DB access disabled. Render generates the encryption secret; no credentials are committed. The service checks PostgreSQL health before reporting readiness and future deploys wait for passing GitHub checks.
+
+1. Sign in to your own Render account, select an appropriate workspace and use **New → Blueprint** with the ChronoVault repository and `main` branch.
+2. Review both compute plans: they must be **Free**. If the workspace already has a free database (for example RentEase), stop, and use a separate eligible workspace if available; do not upgrade, delete or reuse another project's database. Check billing limits before applying.
+3. Apply the Blueprint, wait for the health check, and open the actual service URL displayed by Render. Do not enter real names, email addresses, private files, or sensitive messages. Accounts are not verified by email. Save a one-time recovery code from Account settings before losing account access.
+4. Verify with fictional addresses (e.g. `demo@example.test`) and a future unlock date. Test sealing, early access denial and opening after release. The default public demo is not connected to a blockchain. For actual local blockchain receipts and larger attachments (5 MiB combined), follow Quick start instead.
+
+Free-tier hosting may sleep after inactivity and is not intended for durable storage. Verify current provider limits before deployment. See [Render free service limits](https://render.com/docs/free). Do not rely on this demo for actual long-term memories. The hosted version uses a separate Neon PostgreSQL database and is available at [ChronoVault](https://chronovault-bhumika.onrender.com). V0.5 passed live registration, login, creation, time-lock, integrity, and notification checks. Hosted storage remains quota-limited; avoid sensitive or irreplaceable files.
+
+
+## Optional Sepolia configuration (paused)
+
+The normal hosted preview keeps working without blockchain configuration. No existing capsule is migrated or retroactively anchored. The new registry supports sender-scoped commitments on Sepolia, preventing another wallet from preempting a capsule ID. A user-signed zero-value testnet transaction uses test ETH for gas. Only the random capsule ID, ciphertext hash, release time and registering wallet are public; metadata and encrypted files remain in the off-chain vault. This is not a trustless time-release system.
+
+> **Blocked pending security review.** Do not initiate a registry deployment, connect a wallet to the hosted application, or approve any transaction until the wallet warning has been investigated and resolved. See [review #325105](https://github.com/MetaMask/eth-phishing-detect/issues/325105). The following configuration is a reference for a future verified deployment, not instructions to execute now.
+
+1. After successful review and a separately verified testnet registry deployment, the service owner would add these environment variables to the existing Render web service (maintain the existing database and encryption secrets unchanged):
+   - `CHRONO_CHAIN_MODE=sepolia`
+   - `CHRONO_CONTRACT_ADDRESS`: verified deployment address
+   - `CHRONO_SEPOLIA_RPC_URL`: trusted HTTPS Sepolia RPC endpoint (free tier is sufficient for testing)
+   - `CHRONO_PUBLIC_ORIGIN=https://chronovault-bhumika.onrender.com`
+2. After the configuration has been independently verified, save and deploy. The health endpoint reports configured chain mode, not an independently verified RPC connection. Sign in with a fictional test account, connect the dedicated wallet and seal a capsule with at least five minutes until release. After two confirmations, use **Confirm transaction**, **Verify integrity**, and the Sepolia Etherscan link. Open after the server and blockchain clocks reach the release timestamp. A short unanchored capsule remains optional.
+3. Preserve the same registry, database and encryption key to retain access to anchored capsules. Disabling or changing the registry will make old anchored capsules unavailable until its original configuration is restored; it does not bypass the lock.
+
+The automated `npm run test:contract` suite exercises Sepolia-specific code on a disposable local EVM with chain ID 11155111, including wrong-chain and runtime mismatch rejection, wallet-only signing, sender scoping, two confirmations and time-lock enforcement. Actual public Sepolia deployment and browser-extension signing require a human wallet approval and have not been performed. Pending drafts count toward hosted capsule quotas, including rejected or unconfirmed transactions. Free hosting and testnet availability are not guaranteed; use fictional data only.
