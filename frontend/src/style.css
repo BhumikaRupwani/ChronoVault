@@ -9,3 +9,4 @@
 .activity-icon{display:grid;place-items:center;width:40px;height:40px;border-radius:10px;background:#ffffff0a;flex-shrink:0}
 .activity-text{flex:1;min-width:0;overflow-wrap:anywhere}.activity-text p{margin:4px 0}.activity-text small{color:#9ca6b4}.activity-actions{display:flex;gap:6px;flex-wrap:wrap}.receipt-hash{font-family:monospace;font-size:12px}.activity .btn:disabled{opacity:.45;cursor:not-allowed}
 @media(max-width:600px){.activity-row{flex-wrap:wrap}.activity-actions{margin-left:54px}.activity .panel-head{gap:12px;flex-wrap:wrap}}
+.release-presets{display:flex;flex-wrap:wrap;gap:8px}.release-presets .btn{font-size:12px;padding:7px 10px;min-height:32px}.attachments-picker input[type=file]{max-width:100%;cursor:pointer}

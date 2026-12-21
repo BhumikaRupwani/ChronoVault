@@ -77,8 +77,30 @@ class VaultTests(unittest.TestCase):
             h={"Authorization":"Bearer "+r.json()["token"]}
             body={"title":"Demo","message":"Fictional test text","unlock_at":datetime.fromtimestamp(time.time()+120,timezone.utc).isoformat()}
             file={"name":"test.pdf","media_type":"application/pdf","data":base64.b64encode(b"%PDF-1.4 fixture").decode()}
-            self.assertEqual(self.client.post("/api/v1/capsules",json=body|{"attachments":[file]},headers=h).status_code,422)
-            self.assertEqual(self.client.post("/api/v1/capsules",json=body,headers=h).status_code,201)
+            self.assertEqual(self.client.post("/api/v1/capsules",json=body|{"message":""},headers=h).status_code,422)
+            oversized=dict(file,data=base64.b64encode(b"%PDF-"+b"x"*main.DEMO_FILE).decode())
+            self.assertEqual(self.client.post("/api/v1/capsules",json=body|{"attachments":[oversized]},headers=h).status_code,413)
+            half=dict(file,data=base64.b64encode(b"%PDF-"+b"x"*(main.DEMO_FILES_TOTAL//2)).decode())
+            self.assertEqual(self.client.post("/api/v1/capsules",json=body|{"attachments":[half,half]},headers=h).status_code,413)
+            sealed=self.client.post("/api/v1/capsules",json=body|{"message":"","attachments":[file],"recipient_email":self.client.get("/api/v1/me",headers=self.other).json()["email"]},headers=h)
+            self.assertEqual(sealed.status_code,201,sealed.text)
+            capsule=sealed.json()
+            self.assertEqual(capsule["attachment_count"],1)
+            self.assertNotIn("test.pdf",sealed.text)
+            path=f"/api/v1/capsules/{capsule['id']}/attachments/0"
+            self.assertEqual(self.client.get(path,headers=h).status_code,423)
+            self.assertEqual(self.client.get(path,headers=self.other).status_code,423)
+            self.assertEqual(self.client.get(path,headers=self.user).status_code,404)
+            with patch("backend.main.time.time",return_value=capsule["unlock_at"]+1):
+                for viewer in (h,self.other):
+                    response=self.client.get(path,headers=viewer)
+                    self.assertEqual(response.status_code,200)
+                    self.assertEqual(response.content,b"%PDF-1.4 fixture")
+                    self.assertIn("attachment;",response.headers["Content-Disposition"])
+                opened=self.client.get(f"/api/v1/capsules/{capsule['id']}/open",headers=h).json()
+                self.assertEqual(opened["message"],"")
+                self.assertEqual(opened["attachments"][0]["name"],"test.pdf")
+                self.assertEqual(self.client.get(path,headers=self.user).status_code,404)
             self.assertEqual(self.client.post("/api/v1/capsules",json=body,headers=h).status_code,429)
             self.assertEqual(self.client.post("/api/v1/login",content=b"x"*70000,headers={"Content-Type":"application/json"}).status_code,413)
             self.assertEqual(self.client.post("/api/v1/wallet/challenge",json={"address":"0x"+"a"*40},headers=h).status_code,503)

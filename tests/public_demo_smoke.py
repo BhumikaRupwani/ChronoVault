@@ -1,5 +1,6 @@
 """Run only against an empty/disposable public demo, never real user data."""
 import json
+import base64
 import os
 import time
 import urllib.request
@@ -37,13 +38,18 @@ assert call("/openapi.json")[0]==404
 status,_,raw=call("/api/v1/register",{"name":"Fictional smoke test","email":f"test-{uuid4().hex}@example.test","password":"FictionalOnly123!"})
 assert status==201,raw
 token=json.loads(raw)["token"]
-status,_,raw=call("/api/v1/capsules",{"title":"Demo smoke","message":"Fictional test content","unlock_at":datetime.fromtimestamp(time.time()+120,timezone.utc).isoformat()},token)
+status,_,raw=call("/api/v1/capsules",{"title":"Demo smoke","message":"","attachments":[{"name":"sample.pdf","media_type":"application/pdf","data":base64.b64encode(b"%PDF-1.4\nSynthetic test fixture").decode()}],"unlock_at":datetime.fromtimestamp(time.time()+12,timezone.utc).isoformat()},token)
 assert status==201,raw
 capsule=json.loads(raw)
-assert not capsule["anchored"] and capsule["tx_hash"] is None
+assert not capsule["anchored"] and capsule["tx_hash"] is None and capsule["attachment_count"]==1
 assert call("/api/v1/capsules/"+capsule["id"]+"/open",token=token)[0]==423
+assert call("/api/v1/capsules/"+capsule["id"]+"/attachments/0",token=token)[0]==423
 status,_,raw=call("/api/v1/notifications",token=token)
 assert status==200 and any(n["kind"]=="sealed" for n in json.loads(raw))
 assert json.loads(call("/api/v1/history",token=token)[2])==[]
 assert call("/api/v1/wallet/challenge",{"address":"0x"+"1"*40},token)[0]==503
-print("Public demo container: PostgreSQL, security headers, fictional account, unanchored time lock, notification and wallet restriction passed")
+time.sleep(max(0,capsule["unlock_at"]-time.time()+1))
+status,headers,content=call("/api/v1/capsules/"+capsule["id"]+"/attachments/0",token=token)
+assert status==200 and content==b"%PDF-1.4\nSynthetic test fixture"
+assert "attachment;" in headers["Content-Disposition"]
+print("Public demo container: encrypted file release; PostgreSQL, security headers, fictional account, unanchored time lock, notification and wallet restriction passed")

@@ -1,4 +1,4 @@
-"""ChronoVault V0.5: trusted off-chain encrypted vault + optional local chain."""
+"""ChronoVault V0.6: trusted off-chain encrypted vault + optional local chain."""
 import base64
 import binascii
 import hashlib
@@ -34,7 +34,7 @@ SECRET = os.getenv("CHRONO_ENCRYPTION_SECRET", "")
 if not KEY and len(SECRET) >= 32:
     KEY = base64.urlsafe_b64encode(hashlib.sha256(SECRET.encode()).digest()).decode()
 if not KEY:
-    raise RuntimeError("Set CHRONO_ENCRYPTION_KEY before starting the vault. Never commit it.")
+    raise RuntimeError("Set CHRONO_ENCRYPTION_SECRET (at least 32 random characters) or a valid CHRONO_ENCRYPTION_KEY. Never commit secrets.")
 FERNET = Fernet(KEY.encode())
 
 @contextmanager
@@ -98,7 +98,7 @@ async def lifespan(app):
     init_db()
     yield
 
-app = FastAPI(title="ChronoVault", version="0.5.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
+app = FastAPI(title="ChronoVault", version="0.6.0", lifespan=lifespan, docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc", openapi_url=None if PRODUCTION else "/openapi.json")
 
 # Bound the request before JSON decoding, including chunked requests.
 MAX_BODY = 8 * 1024 * 1024
@@ -108,6 +108,9 @@ DEMO_USERS = 100
 DEMO_CAPSULES = 300
 DEMO_PER_USER = 5
 DEMO_BODY = 64 * 1024
+DEMO_FILE = 1024 * 1024
+DEMO_FILES_TOTAL = 1024 * 1024
+DEMO_CAPSULE_BODY = 2 * 1024 * 1024
 RATE_LOCK = Lock()
 RATE_WINDOW = -1
 RATE_COUNTS = {}
@@ -150,7 +153,7 @@ class CapsuleBodyLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"]!="http" or scope["method"]!="POST" or not scope["path"].startswith("/api/"):
             return await self.app(scope,receive,send)
-        limit=MAX_BODY if not PRODUCTION and scope["path"] in ("/api/v1/capsules","/api/v1/wallet/drafts") else DEMO_BODY
+        limit=(DEMO_CAPSULE_BODY if PRODUCTION else MAX_BODY) if scope["path"] in ("/api/v1/capsules","/api/v1/wallet/drafts") else DEMO_BODY
         raw_length=dict(scope.get("headers",[])).get(b"content-length",b"0")
         try: length=int(raw_length)
         except ValueError: length=limit+1
@@ -235,7 +238,7 @@ class AttachmentInput(BaseModel):
 
 class CapsuleInput(BaseModel):
     title: str = Field(min_length=1,max_length=120)
-    message: str = Field(min_length=1,max_length=10000)
+    message: str = Field(default="",max_length=10000)
     unlock_at: datetime
     recipient_email: str | None = Field(default=None,max_length=254)
     attachments: list[AttachmentInput] = Field(default_factory=list,max_length=3)
@@ -259,7 +262,7 @@ def health():
         with db() as conn: query(conn,"SELECT 1").fetchone()
     except Exception:
         raise HTTPException(503,"Vault storage unavailable")
-    return {"status":"ok","version":"0.5.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
+    return {"status":"ok","version":"0.6.0","storage":"postgresql" if PG else "sqlite","public_demo":PRODUCTION,"chain_mode":"local-chain" if CHAIN else "unanchored","chain_id":31337 if CHAIN else None,"contract":os.getenv("CHRONO_CONTRACT_ADDRESS") if CHAIN else None}
 
 @app.post("/api/v1/register",status_code=201)
 def register(data:Register):
@@ -314,7 +317,7 @@ def media_matches(media,raw):
 
 def pack_capsule(data,cid,user):
     title=data.title.strip()
-    if not title or not data.message.strip(): raise HTTPException(422,"Add a title and message")
+    if not title or (not data.message.strip() and not data.attachments): raise HTTPException(422,"Add a title and a message or attachment")
     recipient=None
     if data.recipient_email:
         with db() as conn:
@@ -329,10 +332,10 @@ def pack_capsule(data,cid,user):
             raise HTTPException(422,"Choose a PDF, JPEG, PNG or WEBP file with a valid file name")
         try: raw=base64.b64decode(file.data,validate=True)
         except (ValueError,binascii.Error): raise HTTPException(422,"Invalid attachment encoding")
-        if not raw or len(raw)>MAX_FILE: raise HTTPException(413,"Each attachment must be no larger than 2 MiB")
+        if not raw or len(raw)>(DEMO_FILE if PRODUCTION else MAX_FILE): raise HTTPException(413,"Each attachment must be no larger than 1 MiB in the hosted preview" if PRODUCTION else "Each attachment must be no larger than 2 MiB")
         if not media_matches(file.media_type,raw): raise HTTPException(422,"Attachment does not match its declared file type")
         total+=len(raw)
-        if total>MAX_FILES_TOTAL: raise HTTPException(413,"Total attachment size must be no larger than 5 MiB")
+        if total>(DEMO_FILES_TOTAL if PRODUCTION else MAX_FILES_TOTAL): raise HTTPException(413,"Total attachment size must be no larger than 1 MiB in the hosted preview" if PRODUCTION else "Total attachment size must be no larger than 5 MiB")
         attachments.append({"name":name,"media_type":file.media_type,"size":len(raw),"data":base64.b64encode(raw).decode("ascii")})
     unlock=int(data.unlock_at.timestamp())
     envelope={"version":2,"id":cid,"owner_id":user["id"],"recipient_id":recipient,"title":title,"unlock_at":unlock,"message":data.message,"attachments":attachments}
@@ -379,7 +382,6 @@ def transaction_history(user=Depends(current_user)):
 @app.post("/api/v1/capsules",status_code=201)
 def create(data:CapsuleInput,user=Depends(current_user)):
     if PRODUCTION:
-        if data.attachments: raise HTTPException(422,"File attachments are available in local development only")
         if data.recipient_email: demo_email(data.recipient_email)
     cid=secrets.token_hex(32)
     packed=pack_capsule(data,cid,user)

@@ -4,7 +4,7 @@
 
 ChronoVault is an independently implemented blockchain-based digital time capsule portfolio project. It combines an encrypted, account-private text vault with an immutable Solidity registry.
 
-## V0.5 working scope
+## V0.6 working scope
 - Register, sign in and sign out; privately list, create, verify and open capsules with encrypted text and attachments.
 - Responsive React TypeScript dashboard with countdowns, filters and authenticated capsule details.
 - FastAPI backend, SQLite for development and PostgreSQL-compatible schema.
@@ -69,18 +69,20 @@ The development service holds the encryption key. Service-sealed capsules use it
 
 Notifications are generated when an authenticated user fetches their activity feed. They cover sealing, receiving a capsule, and reaching its scheduled release time. The UI refreshes the feed every 30 seconds while signed in. Read status is persisted per account; these are in-app reminders, not email or background push notifications. A release reminder does not attest that a blockchain check succeeded. Transaction history contains only stored anchored capsule receipts visible to their owner or registered recipient; use Verify integrity for a live local-chain check.
 
-The Dockerfile prepares a single FastAPI/React public-demo container. It requires private PostgreSQL via `DATABASE_URL` and a stable `CHRONO_ENCRYPTION_SECRET` of at least 32 randomly generated characters (or an existing valid Fernet `CHRONO_ENCRYPTION_KEY`). Never rotate or lose this key without migrating and backing up encrypted data. The public demonstration refuses local-chain configuration and disables wallet linking. It is explicitly unanchored and must use fictional data only. No real wallet funds or sensitive content should be supplied. The public demo requires fictional email addresses ending in .test or .invalid, accepts text only (no file uploads), limits registration and API request rates, and caps accounts at 100, capsules at 300 overall and five per account. These are modest resource protections, not comprehensive abuse prevention; rate limits are per process and reset on restart. Production disables API documentation, wallet linking, and external scripts. The local version retains all existing blockchain and attachment features.
+The Dockerfile prepares a single FastAPI/React public-demo container. It requires private PostgreSQL via `DATABASE_URL` and a stable `CHRONO_ENCRYPTION_SECRET` of at least 32 randomly generated characters (or an existing valid Fernet `CHRONO_ENCRYPTION_KEY`). Never rotate or lose this key without migrating and backing up encrypted data. The public demonstration refuses local-chain configuration and disables wallet linking. It is explicitly unanchored and must use fictional data only. No real wallet funds or sensitive content should be supplied. The public demo requires fictional email addresses ending in .test or .invalid, accepts up to three PDF/JPEG/PNG/WebP files with a 1 MiB combined limit (text optional), limits registration and API request rates, and caps accounts at 100, capsules at 300 overall and five per account. These are modest resource protections, not comprehensive abuse prevention; rate limits are per process and reset on restart. Production disables API documentation, wallet linking, and external scripts. The local version retains all existing blockchain and attachment features.
 
-## Deploy the public demo on Render
+## Deploy the public preview on Render
+
+For the existing live deployment, keep the current Neon connection string, encryption secret, region and free web service configuration unchanged. Use a manual Docker web service with private environment variables: `DATABASE_URL` (Neon PostgreSQL connection string), `CHRONO_ENCRYPTION_SECRET` (stable random value of at least 32 characters), and `ENVIRONMENT=production`. Do not apply the Blueprint below if using Neon; it would attempt to create an additional Render database.
 
 The root `render.yaml` specifies a free Docker web service and a separate free PostgreSQL database with external DB access disabled. Render generates the encryption secret; no credentials are committed. The service checks PostgreSQL health before reporting readiness and future deploys wait for passing GitHub checks.
 
 1. Sign in to your own Render account, select an appropriate workspace and use **New → Blueprint** with the ChronoVault repository and `main` branch.
 2. Review both compute plans: they must be **Free**. If the workspace already has a free database (for example RentEase), stop, and use a separate eligible workspace if available; do not upgrade, delete or reuse another project's database. Check billing limits before applying.
 3. Apply the Blueprint, wait for the health check, and open the actual service URL displayed by Render. Do not enter real names, email addresses, private files, or sensitive messages. Accounts are not verified by email and have no recovery mechanism.
-4. Verify with fictional addresses (e.g. `demo@example.test`) and a future unlock date. Test sealing, early access denial and opening after release. The public demo is not connected to a blockchain. For actual local blockchain receipts and attachments, follow Quick start instead.
+4. Verify with fictional addresses (e.g. `demo@example.test`) and a future unlock date. Test sealing, early access denial and opening after release. The public demo is not connected to a blockchain. For actual local blockchain receipts and larger attachments (5 MiB combined), follow Quick start instead.
 
-Free Render services may sleep after inactivity; free PostgreSQL expires 30 days after creation and is not intended for durable storage. See [Render free service limits](https://render.com/docs/free). Do not rely on this demo for actual long-term memories. No live deployment has been verified.
+Free Render services may sleep after inactivity; free PostgreSQL expires 30 days after creation and is not intended for durable storage. See [Render free service limits](https://render.com/docs/free). Do not rely on this demo for actual long-term memories. The hosted version uses a separate Neon PostgreSQL database and is available at [ChronoVault](https://chronovault-bhumika.onrender.com). V0.5 passed live registration, login, creation, time-lock, integrity, and notification checks. Hosted storage remains quota-limited; avoid sensitive or irreplaceable files.
 
 ## Tests
 
@@ -102,6 +104,7 @@ The integration test uses a disposable SQLite database, a separate localhost cha
 - Later: recovery and stronger key-management design.
 - V0.4: Private in-app notifications, read status, stored blockchain receipt history, and a public-demo container definition.
 - V0.5: Public-demo limits, security headers, PostgreSQL health check, Render Blueprint and container smoke-test CI.
+- V0.6: Hosted encrypted attachments, file-only capsules, quick release date choices, downloadable calendar reminders and byte limits; local attachment and blockchain functionality retained.
 - Later: accessibility review, actual deployment validation, rate limiting beyond a single instance, independent security review.
 - V1.0: Portfolio demo and release verification. Independent security review before handling sensitive data.
 

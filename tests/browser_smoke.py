@@ -59,6 +59,8 @@ with sync_playwright() as p:
     expect(form).to_contain_text("memory.pdf")
     expect(form).to_contain_text("1/3 files")
 
+    form.get_by_role("button",name="In a week").click()
+    assert form.get_by_label("Unlock date and time").input_value()
     form.get_by_label("Unlock date and time").fill((datetime.now()+timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M"))
     form.get_by_role("button",name="Seal capsule",exact=True).click()
     expect(form).to_have_count(0,timeout=45000)
@@ -71,6 +73,12 @@ with sync_playwright() as p:
     modal=page.get_by_role("dialog")
     expect(modal.get_by_text("Transaction hash",exact=True)).to_be_visible()
     expect(modal.get_by_role("button",name="Open capsule")).to_be_disabled()
+    with page.expect_download() as exported:
+        modal.get_by_role("button",name="Add release reminder to calendar").click()
+    reminder=exported.value
+    assert reminder.suggested_filename=="chronovault-release.ics"
+    text=reminder.path().read_text()
+    assert "BEGIN:VCALENDAR" in text and "DTSTART:" in text and "A letter to the future" not in text
     expect(modal).not_to_contain_text("memory.pdf")
     modal.get_by_role("button",name="Verify integrity").click()
     expect(modal.get_by_role("status")).to_contain_text("On-chain commitment and timestamp match",timeout=45000)
