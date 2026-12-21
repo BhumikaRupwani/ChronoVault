@@ -176,7 +176,7 @@ class VaultTests(unittest.TestCase):
     def test_countdown_schedule(self):
         # Relative timing is resolved on the service, not from a stale client timestamp.
         body={"title":"Fictional countdown","message":"Fictional test","delay_seconds":10}
-        for invalid in ({"delay_seconds":9},{"delay_seconds":0},{"delay_seconds":"10"},{"unlock_at":datetime.now(timezone.utc).isoformat(),"delay_seconds":10},{"delay_seconds":None}):
+        for invalid in ({"delay_seconds":9},{"delay_seconds":0},{"delay_seconds":"10"},{"delay_seconds":10.5},{"delay_seconds":31536001},{"unlock_at":datetime.now(timezone.utc).isoformat(),"delay_seconds":10},{"delay_seconds":None}):
             result=self.client.post("/api/v1/capsules",headers=self.user,json=body|invalid)
             self.assertEqual(result.status_code,422,result.text)
         if CHAIN:

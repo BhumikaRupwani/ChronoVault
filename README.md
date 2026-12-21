@@ -6,6 +6,8 @@ ChronoVault is an independently implemented blockchain-based digital time capsul
 
 ## Capsule organization and export
 
+- Custom relative release durations accept whole seconds, minutes, hours or days (up to 365 days). The server still enforces the network-specific minimum.
+- After release, PNG, JPEG and WebP attachments can be previewed on demand with a temporary browser object URL. PDFs remain downloads; no external file preview services are used.
 - Search, filter and sort capsule titles. Set a private category or favorite from capsule details; these account-specific preferences never modify the encrypted capsule or on-chain commitment, and shared recipients have independent labels.
 - Scheduled release countdowns update every second and show elapsed time. The browser clock is informational; the server and optional blockchain still enforce the actual release.
 - After a successful release, download the complete capsule as a ZIP containing the message, receipt metadata and any attachments. The archive is decrypted, so store it securely. ZIP access performs the same authorization, integrity and release checks as individual attachments.

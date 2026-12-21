@@ -1,4 +1,4 @@
-import os,json,urllib.request,io,zipfile
+import os,json,urllib.request,io,zipfile,base64,struct,zlib
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from playwright.sync_api import sync_playwright,expect
@@ -134,9 +134,18 @@ with sync_playwright() as p:
     wallet_form=page.get_by_role("dialog",name="Seal a new capsule")
     wallet_form.get_by_label("Capsule title").fill("Wallet-sealed fictional memory")
     wallet_form.get_by_label("Private message").fill("Wallet test fixture.")
-    wallet_form.get_by_role("button",name="5 minutes",exact=True).click()
-    expect(wallet_form.get_by_role("checkbox")).to_be_checked()
+    wallet_form.get_by_role("button",name="Custom duration",exact=True).click()
+    wallet_form.get_by_label("Duration",exact=True).fill("10")
+    wallet_form.get_by_label("Duration unit").select_option("1")
     wallet_form.get_by_role("button",name="Prepare wallet capsule").click()
+    expect(wallet_form.get_by_role("alert")).to_contain_text("between 60 seconds and 365 days")
+    wallet_form.get_by_label("Duration",exact=True).fill("6")
+    wallet_form.get_by_label("Duration unit").select_option("60")
+    expect(wallet_form.get_by_text("6m 0s until scheduled release")).to_be_visible()
+    expect(wallet_form.get_by_role("checkbox")).to_be_checked()
+    with page.expect_request(lambda request: request.url.endswith("/wallet/drafts") and request.method=="POST") as sent:
+        wallet_form.get_by_role("button",name="Prepare wallet capsule").click()
+    assert sent.value.post_data_json["delay_seconds"]==360
     pending=page.get_by_role("dialog",name="Confirm wallet capsule")
     def tamper(route):
         response=route.fetch()
@@ -230,7 +239,10 @@ with sync_playwright() as p:
     expect(page.locator(".capsule-card").filter(has_text="A letter to the future")).to_be_visible()
     # Create a short-lived synthetic capsule through the real local API.
     session=page.evaluate("sessionStorage.getItem('chronovault-token')")
-    created=page.request.post(BASE+"/api/v1/capsules",headers={"Authorization":"Bearer "+session},data={"title":"Archive fixture","message":"Synthetic archive contents","unlock_at":(datetime.now(timezone.utc)+timedelta(seconds=12)).isoformat()})
+    def png_chunk(kind,data):
+        return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data))
+    png=b"\x89PNG\r\n\x1a\n"+png_chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,2,0,0,0))+png_chunk(b"IDAT",zlib.compress(b"\x00\xff\x00\x00"))+png_chunk(b"IEND",b"")
+    created=page.request.post(BASE+"/api/v1/capsules",headers={"Authorization":"Bearer "+session},data={"title":"Archive fixture","message":"Synthetic archive contents","unlock_at":(datetime.now(timezone.utc)+timedelta(seconds=12)).isoformat(),"attachments":[{"name":"fixture.png","media_type":"image/png","data":base64.b64encode(png).decode()}]})
     assert created.status==201,created.text()
     rpc("evm_increaseTime",[30]);rpc("evm_mine",[])
     page.reload(wait_until="networkidle")
@@ -238,15 +250,23 @@ with sync_playwright() as p:
     expect(archive_card).to_be_visible()
     archive_card.click()
     archive_dialog=page.get_by_role("dialog",name="Archive fixture")
+    expect(archive_dialog.get_by_role("button",name="Preview fixture.png")).to_have_count(0)
     expect(archive_dialog.get_by_role("button",name="Open capsule")).to_be_enabled(timeout=25000)
     archive_dialog.get_by_role("button",name="Open capsule").click()
     expect(archive_dialog.get_by_text("Synthetic archive contents")).to_be_visible(timeout=15000)
+    archive_dialog.get_by_role("button",name="Preview fixture.png").click()
+    image=archive_dialog.get_by_role("img",name="Preview of fixture.png")
+    expect(image).to_be_visible()
+    assert image.evaluate("(img) => img.complete && img.naturalWidth === 1")
+    archive_dialog.get_by_role("button",name="Close image preview").click()
+    expect(image).to_have_count(0)
     with page.expect_download() as download_info:
         archive_dialog.get_by_role("button",name="Download capsule ZIP").click()
     archive_download=download_info.value
     assert archive_download.suggested_filename=="chronovault-capsule.zip"
     with zipfile.ZipFile(archive_download.path()) as bundle:
         assert bundle.read("message.txt")==b"Synthetic archive contents"
+        assert bundle.read("attachments/01-fixture.png")==png
     assert not errors,errors
     browser.close()
     print("Browser: registration, capsule sealing, real transaction receipt, integrity verification, locked access, mobile; wallet wrong-chain, verified signature, rejected transaction recovery, wallet receipt; attachment selection and shared recipient lock passed")
