@@ -6,9 +6,9 @@ A full-stack digital time capsule application that lets users seal a message or 
 
 [Live hosted preview](https://chronovault-bhumika.onrender.com) · [Architecture](docs/architecture.md) · [Local setup](docs/development.md) · [Testing](docs/testing.md) · [Deployment](docs/deployment.md)
 
-> **Live status:** The hosted preview is deployed in off-chain mode on Render with Neon PostgreSQL. The optional blockchain registry works on isolated development chains; public Sepolia activation is paused pending [MetaMask security review #325105](https://github.com/MetaMask/eth-phishing-detect/issues/325105). Do not connect a wallet or bypass a security warning. Use fictional accounts and non-sensitive files only. This is not a production-secure, trustless or guaranteed long-term vault.
-
-![ChronoVault dashboard showing fictional capsules and local development-chain receipts](docs/screenshots/dashboard.png)
+> **Live status:** The hosted preview is deployed in off-chain mode on Render with Neon PostgreSQL. The MetaMask security-warning review for this domain (#325105) was closed as resolved on 21 December 2026. The optional blockchain registry is verified on isolated development chains; public Sepolia activation and live MetaMask transaction verification are the next steps. Use fictional accounts and non-sensitive files only — this is not a production-secure, trustless or guaranteed long-term vault.
+>
+> [ChronoVault dashboard showing fictional capsules and local development-chain receipts](docs/screenshots/dashboard.png)
 
 *Actual local integration-test screenshot, using fictional capsule data and a disposable development wallet. It does not show a live public blockchain deployment.* [Mobile screenshot](docs/screenshots/mobile.png).
 
